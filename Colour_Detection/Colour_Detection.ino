@@ -1,3 +1,43 @@
+/*
+  Vertical-farm harvester - TOMATO VISION with live web view
+  Seeed XIAO ESP32S3 Sense (OV2640), mounted on the end effector.
+
+  This is your red-detection sketch, kept (same web page, same box and crosshair, same diagnostics) and improved.
+  It now also feeds the arm, so it can replace harvester_vision.ino.
+
+  WHAT IS DIFFERENT
+    1. Detection runs on every camera frame in loop(). Before, it only ran when a browser asked for a picture, so the
+       arm would have received nothing with no page open. The page just shows the latest result.
+    2. One line per frame goes to the ESP32 WROOM, in the same format the motion sketch (harvester_pick) reads:
+           V,<frame>,<found>,<dx>,<dy>,<size>,<red>\n
+       dx / dy = fruit centre from the image centre, +right / +down, 1000 = half the image width.
+       size = fruit width as a fraction of image width (1000 = fills it): the "how close" signal for one camera.
+       Wiring: XIAO D1 (GPIO2) -> WROOM GPIO16 (RX2), and GND to GND.
+    3. Wi-Fi no longer blocks start-up. If the hotspot cannot be joined within 12 s it makes a network of its own
+       (see OWN_NETWORK_NAME) so the page still works. The detection and the arm link run the whole time either way.
+    4. RGB565 byte order is checked at start-up (see RGB565_ORDER_MODE). The old code read the buffer as a plain
+       uint16_t, which only decodes correctly if the camera delivers the low byte first. If it does not, red is
+       misread as orange-ish and the background fills with false red pixels. The box is drawn in the same order.
+    5. Red test: green is now compared at 200 % (was 150 %, which accepts hues up to about 40 degrees, i.e. orange,
+       despite the comment). The gap test was dropped: it only ever decided for red values 100-102.
+    6. Region rules: pixels up to 2 px apart join into one fruit (a glint, wire or leaf edge no longer splits it),
+       a region must be reasonably round (MIN_FILL_RATIO 0.35, was 0.18, plus MAX_ASPECT), and a red patch covering
+       most of the picture is ignored (red wall, something right in front of the lens).
+    7. The arm gets the raw measurement of the current frame. The smoothed box is for drawing only, so the arm is
+       not working with a 1-2 frame lag. A position held for a moment after losing the fruit is drawn in yellow and
+       is never reported to the arm as found.
+    8. The page also shows why the largest red region was accepted or rejected, the frame rate, the colour order and
+       the network, which makes tuning from real readings much quicker.
+
+  BOARD SETTINGS (Tools menu)
+    Board: "XIAO_ESP32S3"    PSRAM: "OPI PSRAM"    USB CDC On Boot: "Enabled"
+
+  USING IT
+    Enter your hotspot name and password below (an iPhone hotspot needs "Maximise Compatibility" switched on, because
+    the ESP32 only uses 2.4 GHz). Open the Serial Monitor (115200): it prints the address of the page.
+    Boot it with the camera looking at an ordinary, not-red scene so the colour order check has something to judge.
+    If the page is unreachable, join the TomatoVision network and open http://192.168.4.1/
+*/
 
 #include <Arduino.h>
 #include "esp_camera.h"
@@ -6,6 +46,10 @@
 #include <WebServer.h>
 #include <stdlib.h>
 #include <math.h>
+
+// =====================================================
+// SETTINGS
+// =====================================================
 
 // ---- Wi-Fi (only for looking at the picture and tuning; the arm link does not need it) ----
 const char*    WIFI_SSID     = "iPhone";
@@ -25,8 +69,10 @@ const long    LINK_BAUD    = 115200;
 constexpr int IMAGE_WIDTH  = 160;                  // QQVGA, must match FRAMESIZE_QQVGA below
 constexpr int IMAGE_HEIGHT = 120;
 constexpr int TOTAL_PIXELS = IMAGE_WIDTH * IMAGE_HEIGHT;
-const bool CAM_VFLIP   = false;
-const bool CAM_HMIRROR = false;
+// A camera mounted upside down needs BOTH set (turning a picture round by 180 degrees = flip + mirror). Setting only
+// CAM_VFLIP would give a right-way-up picture that is mirrored left to right, and dx would then steer the wrong way.
+const bool CAM_VFLIP   = true;
+const bool CAM_HMIRROR = true;
 
 // RGB565 byte order: 0 = decide at start-up, 1 = high byte first (what the camera driver normally delivers),
 // 2 = low byte first (what you get by reading the buffer as a plain uint16_t). Set 1 or 2 by hand if the automatic
@@ -38,10 +84,17 @@ const int RGB565_ORDER_MODE = 0;
 const bool AUTO_WHITE_BALANCE = true;
 const int  WB_MODE            = 0;
 const bool AUTO_EXPOSURE      = true;
-const int  BRIGHTNESS = 1, CONTRAST = 1, SATURATION = 1;   // -2 to 2. Saturation +2 can wash colours out.
+const int  CONTRAST = 1, SATURATION = 1;                   // -2 to 2. Saturation +2 can wash colours out.
 
-// JPEG quality of the picture on the page: larger number = more compression / lower quality.
-constexpr int JPEG_QUALITY = 45;
+// Picture too bright? A bright picture washes the red out towards white and the fruit stops passing the colour test.
+// The page has Darker / Brighter buttons that change AE_LEVEL while it runs and show how bright the picture is. Put the
+// level that looks right here. BRIGHTNESS is a second, weaker control: use it only if AE_LEVEL -2 is still too bright.
+const int  AE_LEVEL   = -1;       // -2 (darkest) to 2. Where auto exposure aims.
+const int  BRIGHTNESS = 0;        // -2 to 2. Added after exposure.
+
+// JPEG quality of the picture on the page, 1-100: LARGER = BETTER picture (and a bigger file). Only affects what you
+// see on the page; the detection works on the raw picture and is unaffected.
+constexpr int JPEG_QUALITY = 90;
 
 // ---- Which pixels count as red (0-255 scale) ----
 constexpr int MIN_RED_CHANNEL            = 100;    // red must be at least this bright. Lower it if the fruit is dark.
@@ -64,6 +117,10 @@ constexpr int   HOLD_FRAMES     = 2;               // frames the old box is stil
 
 // ---- Page ----
 constexpr uint32_t PAGE_ACTIVE_MS = 3000;          // a picture is kept for the page only while it has asked within this time
+
+// =====================================================
+// TYPES AND DATA
+// =====================================================
 
 // XIAO ESP32-S3 SENSE camera pins
 #define PWDN_GPIO_NUM     -1
@@ -127,6 +184,12 @@ uint16_t pixelQueue[TOTAL_PIXELS];
 bool        lowByteFirst = false;               // decided in chooseByteOrder()
 const char* orderNote    = "not checked yet";
 
+// How bright the picture is. Measured on every 2nd pixel of every 2nd row of each frame.
+int  pictureBrightness = 0;                     // average brightness, 0-255
+int  washedOutPercent  = 0;                     // share of pixels that are almost white, 0-100
+int  aeLevel           = AE_LEVEL;              // current exposure level (the page can change it)
+bool aeSupported       = false;                 // false if this camera driver has no exposure-level control
+
 uint8_t* snapshot      = nullptr;               // latest frame with the box drawn on it, for the page
 bool     snapshotValid = false;
 bool     pageEverAsked = false;
@@ -143,6 +206,10 @@ NetState netState = NET_NONE;
 uint32_t netStartMs = 0;
 bool     serverStarted = false;
 String   netNote = "Wi-Fi not started";
+
+// =====================================================
+// SMALL HELPERS
+// =====================================================
 
 void fatal(const char* why) {      // plain function on purpose: the Arduino IDE writes its own prototypes, which breaks [[noreturn]]
   while (true) {
@@ -185,6 +252,29 @@ static inline int rednessOf(uint16_t p) {
   if (r * 100 < b * RED_OVER_BLUE_PERCENT) return 0;
   return r - (g > b ? g : b);
 }
+
+// Average brightness and the share of almost-white pixels, from a sample of the picture (for the page only).
+static void measurePicture(const camera_fb_t* fb) {
+  if (fb == nullptr || fb->width != IMAGE_WIDTH || fb->height != IMAGE_HEIGHT ||
+      fb->format != PIXFORMAT_RGB565 || fb->len < (size_t)(TOTAL_PIXELS * 2)) return;
+  long sum = 0;
+  int n = 0, white = 0;
+  for (int y = 0; y < IMAGE_HEIGHT; y += 2) {
+    for (int x = 0; x < IMAGE_WIDTH; x += 2) {
+      int r, g, b;
+      decodeRGB(pixelAt(fb->buf, y * IMAGE_WIDTH + x), r, g, b);
+      sum += (r + 2 * g + b) / 4;
+      if (r >= 235 && g >= 235 && b >= 235) white++;
+      n++;
+    }
+  }
+  pictureBrightness = n ? (int)(sum / n) : 0;
+  washedOutPercent  = n ? (white * 100 + n / 2) / n : 0;
+}
+
+// =====================================================
+// RGB565 BYTE ORDER
+// =====================================================
 
 // How far the colours of a sample of the picture are from neutral grey, read with either byte order.
 static float colourSpread(const camera_fb_t* fb, bool lowFirst) {
@@ -243,6 +333,10 @@ void chooseByteOrder() {
     Serial.printf("Colour order: %s\n", orderNote);
   }
 }
+
+// =====================================================
+// FIND THE FRUIT
+// =====================================================
 
 // nullptr = acceptable. Otherwise a short reason, shown on the page.
 static const char* rejectReason(int count, int boxW, int boxH, float fill) {
@@ -402,6 +496,10 @@ void detectTomato(const camera_fb_t* fb) {
   }
 }
 
+// =====================================================
+// DRAWING (into a copy of the frame, in the camera's own byte order)
+// =====================================================
+
 static void drawPixel(uint8_t* buf, int x, int y, uint16_t colour) {
   if (x >= 0 && x < IMAGE_WIDTH && y >= 0 && y < IMAGE_HEIGHT) setPixel(buf, y * IMAGE_WIDTH + x, colour);
 }
@@ -435,6 +533,10 @@ void drawDetection(uint8_t* buf) {
     }
   }
 }
+
+// =====================================================
+// LINK TO THE MOTION BOARD, REPORTING
+// =====================================================
 
 // What the arm is told, from the raw measurement of this frame.
 static void armNumbers(int& dx, int& dy, int& size) {
@@ -484,11 +586,16 @@ void reportDetection() {
   Serial.println();
 }
 
+// =====================================================
+// ONE FRAME: CAPTURE, DETECT, TELL THE ARM, KEEP A PICTURE FOR THE PAGE
+// =====================================================
+
 void processNextFrame(bool forceSnapshot) {
   camera_fb_t* fb = esp_camera_fb_get();
   if (fb == nullptr) { delay(5); return; }
 
   detectTomato(fb);
+  measurePicture(fb);
   frameCounter++;
   sendToArm();
   countFrame();
@@ -503,6 +610,10 @@ void processNextFrame(bool forceSnapshot) {
   reportDetection();
   esp_camera_fb_return(fb);
 }
+
+// =====================================================
+// WEB PAGE AND DATA
+// =====================================================
 
 void handleCapture() {
   pageEverAsked = true;
@@ -571,11 +682,35 @@ void handleData() {
   json += ",\"fps\":" + String(fps, 1);
   json += ",\"frame\":" + String((unsigned long)frameCounter);
   json += ",\"order\":\"" + String(orderNote) + "\"";
+  json += ",\"bright\":" + String(pictureBrightness);
+  json += ",\"washed\":" + String(washedOutPercent);
+  json += ",\"ae\":" + String(aeSupported ? aeLevel : 99);       // 99 = this camera has no exposure-level control
   json += ",\"net\":\"" + netNote + "\"";
   json += "}";
 
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", json);
+}
+
+// Applies aeLevel to the camera. Returns false if the camera driver has no exposure-level control.
+bool applyExposure() {
+  sensor_t* sensor = esp_camera_sensor_get();
+  if (sensor == nullptr || sensor->set_ae_level == nullptr) return false;
+  return sensor->set_ae_level(sensor, aeLevel) == 0;
+}
+
+// /cam?ae=-1 makes the picture a step darker, /cam?ae=1 a step brighter.
+void handleCam() {
+  if (server.hasArg("ae")) {
+    const int step = clampInt(server.arg("ae").toInt(), -1, 1);
+    const int previous = aeLevel;
+    aeLevel = clampInt(aeLevel + step, -2, 2);
+    aeSupported = applyExposure();
+    if (!aeSupported) aeLevel = previous;
+    Serial.printf("Exposure level now %d%s\n", aeLevel, aeSupported ? "" : " (camera driver has no exposure-level control)");
+  }
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "text/plain", String(aeSupported ? aeLevel : 99));
 }
 
 const char webpage[] PROGMEM = R"rawliteral(
@@ -607,6 +742,7 @@ const char webpage[] PROGMEM = R"rawliteral(
       max-width: 600px;
       border-radius: 8px;
     }
+    button { font-size: 18px; padding: 8px 18px; margin: 0 8px; border-radius: 6px; border: 0; background: #00ff88; color: #202124; }
     .data { font-size: 18px; margin: 9px; }
     .small { color: #bbbbbb; font-size: 14px; margin-top: 6px; }
   </style>
@@ -618,7 +754,19 @@ const char webpage[] PROGMEM = R"rawliteral(
     <h2>Live Camera Feed</h2>
     <img id="camera" alt="Camera feed">
     <div class="small">Green box = the fruit being reported to the arm, crosshair = its centre. Yellow box = fruit lost a moment ago.</div>
-    <div class="small">Use bright, even lighting and a non-red background.</div>
+    <div class="small">Use even lighting and a non-red background.</div>
+  </div>
+
+  <div class="panel">
+    <h2>Picture Brightness</h2>
+    <div class="data">Brightness <span id="bright">0</span> / 255 | washed-out pixels <span id="washed">0</span>%</div>
+    <div class="data">
+      <button onclick="exposure(-1)">Darker</button>
+      <span id="ae">-</span>
+      <button onclick="exposure(1)">Brighter</button>
+    </div>
+    <div class="small" id="brightHint"></div>
+    <div class="small">Rule of thumb: brightness roughly 70 to 160 and washed-out pixels under about 5%. Exposure level runs from -2 (darkest) to 2. Once it looks right, put that level in AE_LEVEL in the sketch.</div>
   </div>
 
   <div class="panel">
@@ -642,6 +790,11 @@ const char webpage[] PROGMEM = R"rawliteral(
     let previousURL = null;
 
     function set(id, value) { document.getElementById(id).textContent = value; }
+
+    async function exposure(step) {
+      try { await fetch("/cam?ae=" + step, { cache: "no-store" }); }
+      catch (error) { console.log(error); }
+    }
 
     async function updateFrame() {
       try {
@@ -675,6 +828,14 @@ const char webpage[] PROGMEM = R"rawliteral(
         set("fps", data.fps); set("frame", data.frame);
         set("order", data.order);
         set("net", data.net);
+
+        set("bright", data.bright);
+        set("washed", data.washed);
+        set("ae", data.ae === 99 ? "exposure level: not available" : "exposure level " + data.ae);
+        let hint = "Brightness looks fine.";
+        if (data.washed > 10 || data.bright > 170) hint = "Too bright: press Darker.";
+        else if (data.bright < 60) hint = "Too dark: press Brighter.";
+        set("brightHint", hint);
       }
       catch (error) {
         console.log(error);
@@ -692,6 +853,10 @@ const char webpage[] PROGMEM = R"rawliteral(
 </body>
 </html>
 )rawliteral";
+
+// =====================================================
+// CAMERA INITIALISATION
+// =====================================================
 
 void initialiseCamera() {
   camera_config_t config = {};
@@ -746,6 +911,7 @@ void initialiseCamera() {
     if (sensor->set_vflip) sensor->set_vflip(sensor, CAM_VFLIP ? 1 : 0);
     if (sensor->set_hmirror) sensor->set_hmirror(sensor, CAM_HMIRROR ? 1 : 0);
     if (sensor->set_brightness) sensor->set_brightness(sensor, BRIGHTNESS);
+    aeSupported = applyExposure();           // sets the exposure level (aeLevel starts as AE_LEVEL)
     if (sensor->set_contrast) sensor->set_contrast(sensor, CONTRAST);
     if (sensor->set_saturation) sensor->set_saturation(sensor, SATURATION);
     if (sensor->set_exposure_ctrl) sensor->set_exposure_ctrl(sensor, AUTO_EXPOSURE ? 1 : 0);
@@ -755,6 +921,10 @@ void initialiseCamera() {
     if (sensor->set_wb_mode) sensor->set_wb_mode(sensor, WB_MODE);
   }
 }
+
+// =====================================================
+// WI-FI (never blocks the detection)
+// =====================================================
 
 void startServerOnce() {
   if (serverStarted) return;
@@ -805,6 +975,10 @@ void serviceNetwork() {
   }
 }
 
+// =====================================================
+// SETUP AND LOOP
+// =====================================================
+
 void setup() {
   Serial.begin(115200);
   delay(1000);
@@ -825,6 +999,7 @@ void setup() {
   });
   server.on("/capture", HTTP_GET, handleCapture);
   server.on("/data", HTTP_GET, handleData);
+  server.on("/cam", HTTP_GET, handleCam);
 
   startNetwork();                        // does not wait: the frame loop below starts straight away
   fpsWindowStart = millis();
