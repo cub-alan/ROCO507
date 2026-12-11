@@ -1,49 +1,66 @@
 /*
-  Vertical-farm harvester - TOMATO VISION with live web view
+  Vertical-farm harvester - TOMATO VISION, WIRELESS LINK TO THE ARM, live web view
   Seeed XIAO ESP32S3 Sense (OV2640), mounted on the end effector.
 
-  This is your red-detection sketch, kept (same web page, same box and crosshair, same diagnostics) and improved.
-  It now also feeds the arm, so it can replace harvester_vision.ino.
+  This is harvester_vision_web (same detection, same web page) with the wire to the motion board replaced by a
+  radio link (ESP-NOW), and the "close enough, cut now" decision added. Pair it with arm_track_cut on the WROOM.
 
-  WHAT IS DIFFERENT
-    1. Detection runs on every camera frame in loop(). Before, it only ran when a browser asked for a picture, so the
-       arm would have received nothing with no page open. The page just shows the latest result.
-    2. One line per frame goes to the ESP32 WROOM, in the same format the motion sketch (harvester_pick) reads:
-           V,<frame>,<found>,<dx>,<dy>,<size>,<red>\n
-       dx / dy = fruit centre from the image centre, +right / +down, 1000 = half the image width.
-       size = fruit width as a fraction of image width (1000 = fills it): the "how close" signal for one camera.
-       Wiring: XIAO D1 (GPIO2) -> WROOM GPIO16 (RX2), and GND to GND.
-    3. Wi-Fi no longer blocks start-up. If the hotspot cannot be joined within 12 s it makes a network of its own
-       (see OWN_NETWORK_NAME) so the page still works. The detection and the arm link run the whole time either way.
-    4. RGB565 byte order is checked at start-up (see RGB565_ORDER_MODE). The old code read the buffer as a plain
-       uint16_t, which only decodes correctly if the camera delivers the low byte first. If it does not, red is
-       misread as orange-ish and the background fills with false red pixels. The box is drawn in the same order.
-    5. Red test: green is now compared at 200 % (was 150 %, which accepts hues up to about 40 degrees, i.e. orange,
-       despite the comment). The gap test was dropped: it only ever decided for red values 100-102.
-    6. Region rules: pixels up to 2 px apart join into one fruit (a glint, wire or leaf edge no longer splits it),
-       a region must be reasonably round (MIN_FILL_RATIO 0.35, was 0.18, plus MAX_ASPECT), and a red patch covering
-       most of the picture is ignored (red wall, something right in front of the lens).
-    7. The arm gets the raw measurement of the current frame. The smoothed box is for drawing only, so the arm is
-       not working with a 1-2 frame lag. A position held for a moment after losing the fruit is drawn in yellow and
-       is never reported to the arm as found.
-    8. The page also shows why the largest red region was accepted or rejected, the frame rate, the colour order and
-       the network, which makes tuning from real readings much quicker.
+  WHAT IT SENDS
+    One small radio packet per camera frame to the motion board (ESP-NOW broadcast: no MAC addresses to type in,
+    and the motion board finds the right Wi-Fi channel by itself). Each packet holds:
+      found   a red tomato is in this frame         -> the motion board OPENS the scissors and starts tracking
+      ex, ey  where it is, measured from the AIM point, +right / +down, 1000 = half the picture width
+      size    its width as a fraction of the picture width (1000 = fills it): the "how close" signal
+      cut     the tomato is close enough AND lined up on the aim point for CUT_FRAMES frames in a row
+                                                     -> the motion board CLOSES the scissors
+      cutSize / cutSizeMax   the cut window, so the motion board knows how close it has to get
+    A packet is sent every frame even when nothing is seen, so the motion board knows the camera is alive.
+
+  TEACHING THE CUT POINT, SO IT CUTS THE STEM AND NOT THE FRUIT (do this once, with the page open)
+    The camera only sees the red fruit, not the stem, so it works from the fruit: the stem is straight above it.
+    1. Hang the tomato on its stem (or string) the way it will hang in the demo.
+    2. Jog the arm (arm_track_cut: z, j1, j2, wrist, grip to 1120) until the OPEN scissors are round the stem,
+       just above the top of the fruit, with the stem well inside the blades (not at the tips). Then type
+       back 25 in arm_track_cut (25 = its CUT_PUSH_MM): the blades only reach a little past the camera, so the arm
+       lines up from 25 mm back, where the camera still sees the whole fruit, and pushes the last 25 mm in blind.
+    3. Press "Set cut point here" on the page. That records where the fruit sits in the picture and how big it looks
+       from exactly that spot. It works straight away, and the Serial Monitor prints three lines to paste over
+       AIM_X_PERMILLE / AIM_Y_PERMILLE / CUT_SIZE_PERMILLE so it is kept after a restart.
+    From then on the arm steers until the camera sees the fruit exactly as it did from the taught spot, which puts the
+    blades back on the stem. The cyan cross on the picture is the taught aim point. The box turns MAGENTA while the
+    cut command is being sent. The command is only sent when ALL of these hold for CUT_FRAMES frames in a row:
+      - the fruit is on the aim point (within CUT_CENTRE_TOL_PERMILLE),
+      - it is CUT_SIZE_PERMILLE big, give or take a few % (CUT_BELOW_PERCENT / CUT_ABOVE_PERCENT): too small = not
+        there yet, too big = too close (the blades would be past the stem, maybe on the fruit),
+      - the fruit is not cut off by two edges of the picture at once (then its size can't be measured). Cut off
+        at ONE edge is fine: its size and centre are worked out from the edge that is still visible.
+    Cutting too far away or too close? Press "Cut closer" / "Cut further" on the page (5 % a press, works at once),
+    or teach the cut point again. The Serial Monitor prints the CUT_SIZE_PERMILLE line to paste in to keep it.
+
+  WI-FI AND THE RADIO LINK
+    The page and the radio link share one radio, so they always use the same Wi-Fi channel. That is fine: the motion
+    board listens on each channel in turn until it hears this board, then stays there.
+    - USE_HOTSPOT = true: joins your hotspot (page at the address printed in the Serial Monitor). While it is still
+      joining (up to 12 s) the radio link is patchy. If it cannot join, it makes its own network on
+      OWN_NETWORK_CHANNEL, as before.
+    - USE_HOTSPOT = false: makes its own network straight away (join TomatoVision, open http://192.168.4.1/).
+      This is the steadiest link for a demo, because no phone can move the channel.
+    LINK_ID must be the same number in both sketches. Change it if another group nearby uses this code.
 
   BOARD SETTINGS (Tools menu)
     Board: "XIAO_ESP32S3"    PSRAM: "OPI PSRAM"    USB CDC On Boot: "Enabled"
+    No extra libraries (ESP-NOW and the camera driver come with the ESP32 board package, version 2.x or 3.x).
 
-  USING IT
-    Enter your hotspot name and password below (an iPhone hotspot needs "Maximise Compatibility" switched on, because
-    the ESP32 only uses 2.4 GHz). Open the Serial Monitor (115200): it prints the address of the page.
-    Boot it with the camera looking at an ordinary, not-red scene so the colour order check has something to judge.
-    If the page is unreachable, join the TomatoVision network and open http://192.168.4.1/
+  Boot it with the camera looking at an ordinary, not-red scene so the colour order check has something to judge.
 */
 
 #include <Arduino.h>
 #include "esp_camera.h"
-#include "img_converters.h"          // frame2jpg (some board package versions do not pull this in on their own)
+#include "img_converters.h"          // frame2jpg_cb (some board package versions do not pull this in on their own)
 #include <WiFi.h>
 #include <WebServer.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
 #include <stdlib.h>
 #include <math.h>
 
@@ -51,19 +68,35 @@
 // SETTINGS
 // =====================================================
 
-// ---- Wi-Fi (only for looking at the picture and tuning; the arm link does not need it) ----
+// ---- Wi-Fi (for the page; see the notes at the top) ----
+const bool     USE_HOTSPOT   = true;                     // false = make our own network straight away (steadiest link)
 const char*    WIFI_SSID     = "iPhone";
 const char*    WIFI_PASSWORD = "12345678";
 const uint32_t WIFI_CONNECT_TIMEOUT_MS = 12000;
 const bool     FALLBACK_TO_OWN_NETWORK = true;           // if the hotspot cannot be joined, make a network of our own
 const char*    OWN_NETWORK_NAME     = "TomatoVision";
 const char*    OWN_NETWORK_PASSWORD = "tomato123";         // at least 8 characters
+const uint8_t  OWN_NETWORK_CHANNEL  = 1;                   // 1-13. The motion board finds it by itself.
 
-// ---- Link to the motion board (same line format as harvester_vision.ino) ----
-const bool    LINK_ENABLED = true;
+// ---- Radio link to the motion board (ESP-NOW) ----
+const bool    ESPNOW_ENABLED = true;
+const uint8_t LINK_ID        = 7;      // any number 0-255, must match LINK_ID in arm_track_cut
+
+// ---- The old wire to the motion board (optional, off: the radio link replaces it) ----
+const bool    WIRED_LINK_ENABLED = false;
 const uint8_t PIN_LINK_RX  = 1;      // D0 / GPIO1 (unused, no wire needed)
 const uint8_t PIN_LINK_TX  = 2;      // D1 / GPIO2 -> WROOM GPIO16
 const long    LINK_BAUD    = 115200;
+
+// ---- When to tell the arm to cut. TEACH the first three with the "Set cut point here" button (see the top). ----
+const int AIM_X_PERMILLE          = 0;     // where the fruit sits in the picture when the blades are on its stem, +right
+const int AIM_Y_PERMILLE          = 0;     // +down. Same scale as dx / dy on the page.
+const int CUT_SIZE_PERMILLE       = 480;   // "size" of the fruit when the blades are on its stem (bigger = cuts closer)
+const int CUT_BELOW_PERCENT       = 3;     // cut window: from this % smaller than CUT_SIZE (a touch further away) ...
+const int CUT_ABOVE_PERCENT       = 10;    // ... to this % bigger (closer). Any bigger = too close, blades past the stem.
+const int CLOSER_STEP_PERCENT     = 5;     // what one press of "Cut closer" / "Cut further" on the page changes
+const int CUT_CENTRE_TOL_PERMILLE = 120;   // ... and within this of the aim point, left/right and up/down
+const int CUT_FRAMES              = 3;     // ... in this many frames in a row
 
 // ---- Camera ----
 constexpr int IMAGE_WIDTH  = 160;                  // QQVGA, must match FRAMESIZE_QQVGA below
@@ -113,7 +146,12 @@ constexpr float MAX_FRAME_FRACTION  = 0.60f;       // ignore a red region coveri
 // ---- Following the same fruit from frame to frame ----
 constexpr float TRACK_MAX_JUMP  = 60.0f;           // pixels a fruit may move between frames and still be "the same"
 constexpr float BOX_SMOOTHING   = 0.40f;           // for the drawn box only
-constexpr int   HOLD_FRAMES     = 2;               // frames the old box is still drawn (yellow) after the fruit is lost
+constexpr int   HOLD_FRAMES     = 3;               // frames the last position is kept after the fruit is lost (drawn yellow)
+const bool      REPORT_HELD_TO_ARM = true;         // also tell the arm about those held frames (marked as held, so it
+                                                   // can stop the sweep on flickering detection but never cuts on them)
+// "More sensitive" / "Less sensitive" on the page move all the thresholds above by this many steps at once (it
+// prints the lines to paste in). Start value here: 0 = the values above, 1 = one step more sensitive, -1 = less.
+const int       SENSITIVITY     = 0;
 
 // ---- Page ----
 constexpr uint32_t PAGE_ACTIVE_MS = 3000;          // a picture is kept for the page only while it has asked within this time
@@ -139,6 +177,26 @@ constexpr uint32_t PAGE_ACTIVE_MS = 3000;          // a picture is kept for the 
 #define VSYNC_GPIO_NUM    38
 #define HREF_GPIO_NUM     47
 #define PCLK_GPIO_NUM     13
+
+// The radio packet. MUST be identical in arm_track_cut (same fields, same order).
+const uint32_t LINK_MAGIC   = 0x544F4D41;          // "TOMA"
+const uint8_t  LINK_VERSION = 2;
+enum { PKT_FOUND = 1, PKT_CUT = 2, PKT_CLIPPED = 4, PKT_HELD = 8 };   // HELD: lost a moment ago, last position sent
+struct __attribute__((packed)) VisionPacket {
+  uint32_t magic;
+  uint8_t  version;
+  uint8_t  linkId;
+  uint8_t  flags;        // PKT_FOUND, PKT_CUT, PKT_CLIPPED (fruit runs off the edge of the picture)
+  uint8_t  channel;      // Wi-Fi channel this board is on (information only)
+  uint32_t frame;
+  int16_t  ex, ey;       // tomato centre from the aim point, +right / +down, permille of half the picture width
+  int16_t  size;         // tomato width, permille of the picture width
+  int16_t  red;          // how red, 0-255
+  int16_t  cutSize;      // cut window: at least this big ...
+  int16_t  cutSizeMax;   // ... and no bigger than this
+};
+
+const uint8_t BROADCAST_MAC[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 struct Region {                // one connected patch of red pixels
   int   count = 0;
@@ -207,6 +265,38 @@ uint32_t netStartMs = 0;
 bool     serverStarted = false;
 String   netNote = "Wi-Fi not started";
 
+// Radio link and the cut decision
+bool     espnowReady   = false;
+uint32_t packetsSent   = 0;
+uint32_t packetsFailed = 0;
+uint8_t  radioChannel  = 0;                     // Wi-Fi channel the radio is on now
+uint32_t lastChannelCheckMs = 0;
+int      cutRun = 0;                            // frames in a row that met the cut rules
+bool     cutNow = false;                        // the cut command is being sent
+int      aimX    = AIM_X_PERMILLE;              // the cut point in use (the page button changes these)
+int      aimY    = AIM_Y_PERMILLE;
+int      cutSize = CUT_SIZE_PERMILLE;
+
+// Detection thresholds in use (the page's sensitivity buttons change them).
+int   sensitivity   = SENSITIVITY;
+int   minRedChannel = MIN_RED_CHANNEL;
+int   redOverGreen  = RED_OVER_GREEN_PERCENT;
+int   redOverBlue   = RED_OVER_BLUE_PERCENT;
+int   minRedPixels  = MIN_RED_PIXELS;
+float minFill       = MIN_FILL_RATIO;
+
+// The last real detection, sent again for HOLD_FRAMES frames if the fruit flickers out.
+Region lastFound;
+
+// How often the fruit is seen, and why not, over the last 2 seconds (for the page and the Serial Monitor).
+const char* const WHY_NAMES[] = {"no red at all", "too few red pixels", "box too small", "covers too much of the picture",
+                                 "too sparse (fill ratio)", "wrong shape (too long and thin)"};
+const int NUM_WHY = sizeof(WHY_NAMES) / sizeof(WHY_NAMES[0]);
+int      statFrames = 0, statFound = 0, statWhy[NUM_WHY] = {};
+uint32_t statStartMs = 0;
+int      seenPercent = 0;                       // results of the last 2 s window
+const char* mainMissReason = "-";
+
 // =====================================================
 // SMALL HELPERS
 // =====================================================
@@ -247,9 +337,9 @@ static inline void decodeRGB(uint16_t p, int& r, int& g, int& b) {
 static inline int rednessOf(uint16_t p) {
   int r, g, b;
   decodeRGB(p, r, g, b);
-  if (r < MIN_RED_CHANNEL) return 0;
-  if (r * 100 < g * RED_OVER_GREEN_PERCENT) return 0;
-  if (r * 100 < b * RED_OVER_BLUE_PERCENT) return 0;
+  if (r < minRedChannel) return 0;
+  if (r * 100 < g * redOverGreen) return 0;
+  if (r * 100 < b * redOverBlue) return 0;
   return r - (g > b ? g : b);
 }
 
@@ -340,10 +430,10 @@ void chooseByteOrder() {
 
 // nullptr = acceptable. Otherwise a short reason, shown on the page.
 static const char* rejectReason(int count, int boxW, int boxH, float fill) {
-  if (count < MIN_RED_PIXELS) return "too few red pixels";
+  if (count < minRedPixels) return "too few red pixels";
   if (boxW < MIN_BOX_WIDTH || boxH < MIN_BOX_HEIGHT) return "box too small";
   if (count > MAX_FRAME_FRACTION * TOTAL_PIXELS) return "covers too much of the picture";
-  if (fill < MIN_FILL_RATIO) return "too sparse (fill ratio)";
+  if (fill < minFill) return "too sparse (fill ratio)";
   const float aspect = boxW > boxH ? (float)boxW / boxH : (float)boxH / boxW;
   if (aspect > MAX_ASPECT) return "wrong shape (too long and thin)";
   return nullptr;
@@ -484,16 +574,86 @@ void detectTomato(const camera_fb_t* fb) {
 
     target.found = true;
     target.region = best;               // the arm gets this raw measurement, not the smoothed box
+    lastFound = best;
   } else {
     missedFrames++;
     if (tracking && missedFrames <= HOLD_FRAMES && showValid) {
-      target.held = true;               // still drawn, but never reported as found
+      target.held = true;               // still drawn; sent to the arm as HELD (never as found)
+      target.region = lastFound;
     } else {
       tracking = false;
       showValid = false;
       trackPixels = 0;
     }
   }
+}
+
+// =====================================================
+// WHAT THE ARM IS TOLD, AND THE CUT DECISION
+// =====================================================
+
+// Does the fruit run off an edge of the picture? (Close up this happens easily.)
+static bool touchesSide()   { return target.region.minX <= 0 || target.region.maxX >= IMAGE_WIDTH - 1; }
+static bool touchesTopBot() { return target.region.minY <= 0 || target.region.maxY >= IMAGE_HEIGHT - 1; }
+bool fruitClipped() { return target.found && (touchesSide() || touchesTopBot()); }
+
+// Cut off at two edges (both sides, top and bottom, or a side and the top/bottom): the size can't be worked out.
+bool fruitBadlyClipped() {
+  if (!target.found) return false;
+  const Region& r = target.region;
+  const bool l = r.minX <= 0, rt = r.maxX >= IMAGE_WIDTH - 1, t = r.minY <= 0, b = r.maxY >= IMAGE_HEIGHT - 1;
+  return (l && rt) || (t && b) || ((l || rt) && (t || b));
+}
+
+int cutSizeMin() { return cutSize * (100 - CUT_BELOW_PERCENT) / 100; }
+int cutSizeMax() { return cutSize * (100 + CUT_ABOVE_PERCENT) / 100; }
+
+// From the raw measurement of this frame. dx / dy are from the picture centre (what the page shows).
+// A fruit cut off by an edge has a box that is too small and a centre pulled inwards. A round fruit is as tall as it
+// is wide, so the side that is NOT cut off gives the true size, and the centre is put half that size in from the
+// edge that is still visible.
+static void armNumbers(int& dx, int& dy, int& size) {
+  const Region& r = target.region;
+  const float boxW = (float)(r.maxX - r.minX + 1), boxH = (float)(r.maxY - r.minY + 1);
+  const bool side = touchesSide(), topBot = touchesTopBot();
+  float cx = r.cx, cy = r.cy, diam;
+  if (!side && !topBot) {
+    diam = 0.5f * (boxW + boxH);
+  } else if (!side) {                                        // cut off at the top or bottom: trust the width
+    diam = boxW;
+    const bool top = r.minY <= 0, bottom = r.maxY >= IMAGE_HEIGHT - 1;
+    if (top && !bottom)      cy = (r.maxY + 0.5f) - 0.5f * diam;
+    else if (bottom && !top) cy = (r.minY - 0.5f) + 0.5f * diam;
+  } else if (!topBot) {                                      // cut off at the left or right: trust the height
+    diam = boxH;
+    const bool left = r.minX <= 0, right = r.maxX >= IMAGE_WIDTH - 1;
+    if (left && !right)      cx = (r.maxX + 0.5f) - 0.5f * diam;
+    else if (right && !left) cx = (r.minX - 0.5f) + 0.5f * diam;
+  } else {
+    diam = boxW > boxH ? boxW : boxH;                        // cut off both ways: best guess only
+  }
+  const float half = IMAGE_WIDTH / 2.0f;
+  dx = (int)lroundf((cx - IMAGE_WIDTH / 2.0f) * 1000.0f / half);
+  dy = (int)lroundf((cy - IMAGE_HEIGHT / 2.0f) * 1000.0f / half);
+  size = (int)lroundf(1000.0f * diam / IMAGE_WIDTH);
+}
+
+// Lined up on the taught cut point, inside the size window, whole fruit in view, for CUT_FRAMES frames in a row
+// = send the cut command.
+void updateCutState() {
+  bool ok = false;
+  if (target.found && !fruitBadlyClipped()) {
+    int dx, dy, size;
+    armNumbers(dx, dy, size);
+    ok = size >= cutSizeMin() && size <= cutSizeMax() &&
+         abs(dx - aimX) <= CUT_CENTRE_TOL_PERMILLE &&
+         abs(dy - aimY) <= CUT_CENTRE_TOL_PERMILLE;
+  }
+  cutRun = ok ? cutRun + 1 : 0;
+  const bool was = cutNow;
+  cutNow = cutRun >= CUT_FRAMES;
+  if (cutNow && !was) Serial.println("CUT: tomato is close enough and lined up - telling the arm to close the scissors");
+  if (!cutNow && was) Serial.println("CUT command stopped (tomato moved, lost, or not close enough any more)");
 }
 
 // =====================================================
@@ -504,9 +664,24 @@ static void drawPixel(uint8_t* buf, int x, int y, uint16_t colour) {
   if (x >= 0 && x < IMAGE_WIDTH && y >= 0 && y < IMAGE_HEIGHT) setPixel(buf, y * IMAGE_WIDTH + x, colour);
 }
 
+// Cyan cross on the aim point (where the arm steers the tomato to)
+void drawAim(uint8_t* buf) {
+  const float half = IMAGE_WIDTH / 2.0f;
+  const int ax = (int)lroundf(IMAGE_WIDTH / 2.0f + aimX * half / 1000.0f);
+  const int ay = (int)lroundf(IMAGE_HEIGHT / 2.0f + aimY * half / 1000.0f);
+  for (int i = 2; i <= 4; i++) {                               // a cross with a gap in the middle
+    drawPixel(buf, ax + i, ay, 0x07FF);
+    drawPixel(buf, ax - i, ay, 0x07FF);
+    drawPixel(buf, ax, ay + i, 0x07FF);
+    drawPixel(buf, ax, ay - i, 0x07FF);
+  }
+}
+
 void drawDetection(uint8_t* buf) {
+  drawAim(buf);
   if (!(target.found || target.held) || !showValid) return;
-  const uint16_t colour = target.found ? 0x07E0 : 0xFFE0;      // green, or yellow while only holding the old position
+  // magenta while sending the cut command, green when found, yellow while only holding the old position
+  const uint16_t colour = (target.found && cutNow) ? 0xF81F : (target.found ? 0x07E0 : 0xFFE0);
 
   const int minX = clampInt((int)lroundf(showMinX), 0, IMAGE_WIDTH - 1);
   const int maxX = clampInt((int)lroundf(showMaxX), 0, IMAGE_WIDTH - 1);
@@ -524,7 +699,7 @@ void drawDetection(uint8_t* buf) {
     }
   }
 
-  if (target.found) {                                          // crosshair on the centre that is sent to the arm
+  if (target.found) {                                          // crosshair on the measured centre
     const int cx = clampInt((int)lroundf(target.region.cx), 0, IMAGE_WIDTH - 1);
     const int cy = clampInt((int)lroundf(target.region.cy), 0, IMAGE_HEIGHT - 1);
     for (int i = -5; i <= 5; i++) {
@@ -534,30 +709,101 @@ void drawDetection(uint8_t* buf) {
   }
 }
 
+// How often the fruit was seen over the last 2 s, and the commonest reason when it wasn't.
+void updateStats() {
+  statFrames++;
+  if (target.found) statFound++;
+  else for (int i = 0; i < NUM_WHY; i++) if (!strcmp(largestVerdict, WHY_NAMES[i])) { statWhy[i]++; break; }
+  if (millis() - statStartMs < 2000) return;
+  seenPercent = statFrames ? statFound * 100 / statFrames : 0;
+  int top = -1;
+  for (int i = 0; i < NUM_WHY; i++) if (statWhy[i] > 0 && (top < 0 || statWhy[i] > statWhy[top])) top = i;
+  mainMissReason = top >= 0 ? WHY_NAMES[top] : "-";
+  statFrames = statFound = 0;
+  for (int i = 0; i < NUM_WHY; i++) statWhy[i] = 0;
+  statStartMs = millis();
+}
+
+// Applies a sensitivity level: each step up loosens every red test a little (each step down tightens it).
+void applySensitivity() {
+  minRedChannel = clampInt(MIN_RED_CHANNEL - 10 * sensitivity, 40, 200);
+  redOverGreen  = clampInt(RED_OVER_GREEN_PERCENT - 15 * sensitivity, 110, 300);
+  redOverBlue   = clampInt(RED_OVER_BLUE_PERCENT - 10 * sensitivity, 105, 250);
+  minRedPixels  = clampInt(MIN_RED_PIXELS - 8 * sensitivity, 10, 200);
+  minFill       = constrain(MIN_FILL_RATIO - 0.04f * sensitivity, 0.10f, 0.70f);
+}
+
 // =====================================================
-// LINK TO THE MOTION BOARD, REPORTING
+// RADIO LINK TO THE MOTION BOARD
 // =====================================================
 
-// What the arm is told, from the raw measurement of this frame.
-static void armNumbers(int& dx, int& dy, int& size) {
-  const Region& r = target.region;
-  const float half = IMAGE_WIDTH / 2.0f;
-  dx = (int)lroundf((r.cx - IMAGE_WIDTH / 2.0f) * 1000.0f / half);
-  dy = (int)lroundf((r.cy - IMAGE_HEIGHT / 2.0f) * 1000.0f / half);
-  const float boxW = (float)(r.maxX - r.minX + 1), boxH = (float)(r.maxY - r.minY + 1);
-  size = (int)lroundf(1000.0f * (boxW + boxH) * 0.5f / IMAGE_WIDTH);
+// Broadcast "peer": every listening board gets the packets, so no MAC address has to be typed in anywhere.
+// It goes on the station side when that exists (it does in both of our Wi-Fi modes), otherwise on the access point.
+void espnowAddPeer() {
+  if (!espnowReady) return;
+  if (esp_now_is_peer_exist(BROADCAST_MAC)) esp_now_del_peer(BROADCAST_MAC);
+  esp_now_peer_info_t peer = {};
+  memcpy(peer.peer_addr, BROADCAST_MAC, 6);
+  peer.channel = 0;                                            // 0 = whatever channel the radio is on
+  peer.ifidx   = (WiFi.getMode() & WIFI_MODE_STA) ? WIFI_IF_STA : WIFI_IF_AP;
+  peer.encrypt = false;
+  if (esp_now_add_peer(&peer) != ESP_OK) Serial.println("ESP-NOW: could not add the broadcast peer - the arm will hear nothing");
 }
+
+// Must be called after Wi-Fi has been switched on (WiFi.mode).
+void espnowStart() {
+  if (!ESPNOW_ENABLED || espnowReady) return;
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("!! ESP-NOW did not start - the arm link will not work");
+    return;
+  }
+  espnowReady = true;
+  espnowAddPeer();
+  Serial.printf("ESP-NOW started (link id %d). This board's MAC: %s\n", LINK_ID, WiFi.macAddress().c_str());
+}
+
+static inline int16_t to16(int v) { return (int16_t)clampInt(v, -32000, 32000); }
 
 void sendToArm() {
-  if (!LINK_ENABLED) return;
-  if (target.found) {
-    int dx, dy, size;
-    armNumbers(dx, dy, size);
-    Serial1.printf("V,%lu,1,%d,%d,%d,%d\n", (unsigned long)frameCounter, dx, dy, size, target.region.meanRed);
-  } else {
-    Serial1.printf("V,%lu,0,0,0,0,0\n", (unsigned long)frameCounter);   // still sent, so the motion board knows we are alive
+  int dx = 0, dy = 0, size = 0;
+  const bool held = REPORT_HELD_TO_ARM && target.held && !target.found;
+  if (target.found || held) armNumbers(dx, dy, size);
+
+  if (ESPNOW_ENABLED && espnowReady) {
+    VisionPacket p = {};
+    p.magic   = LINK_MAGIC;
+    p.version = LINK_VERSION;
+    p.linkId  = LINK_ID;
+    p.flags   = (target.found ? PKT_FOUND : 0) | ((target.found && cutNow) ? PKT_CUT : 0) |
+                (fruitBadlyClipped() ? PKT_CLIPPED : 0) | (held ? PKT_HELD : 0);
+    p.channel = radioChannel;
+    p.frame   = frameCounter;
+    p.ex      = (target.found || held) ? to16(dx - aimX) : 0;
+    p.ey      = (target.found || held) ? to16(dy - aimY) : 0;
+    p.size    = to16(size);
+    p.red     = target.found ? to16(target.region.meanRed) : 0;
+    p.cutSize    = to16(cutSizeMin());
+    p.cutSizeMax = to16(cutSizeMax());
+    if (esp_now_send(BROADCAST_MAC, (const uint8_t*)&p, sizeof(p)) == ESP_OK) packetsSent++;
+    else packetsFailed++;
+  }
+
+  if (WIRED_LINK_ENABLED) {               // old line format, for harvester_pick / arm_scan on the wire
+    if (target.found) Serial1.printf("V,%lu,1,%d,%d,%d,%d\n", (unsigned long)frameCounter, dx, dy, size, target.region.meanRed);
+    else              Serial1.printf("V,%lu,0,0,0,0,0\n", (unsigned long)frameCounter);
   }
 }
+
+String linkText() {
+  if (!ESPNOW_ENABLED) return "Radio link switched off (ESPNOW_ENABLED = false)";
+  if (!espnowReady)    return "Radio link NOT running (ESP-NOW did not start)";
+  return "ESP-NOW broadcast, channel " + String(radioChannel) + ", link id " + String(LINK_ID) + ", " +
+         String(packetsSent) + " sent, " + String(packetsFailed) + " failed";
+}
+
+// =====================================================
+// REPORTING
+// =====================================================
 
 void countFrame() {
   fpsFrames++;
@@ -574,14 +820,15 @@ void reportDetection() {
   if (now - lastSerialReport < 1000) return;
   lastSerialReport = now;
 
-  Serial.printf("Red pixels: %d | Largest region: %d (%s) | Detected: %s | %.1f frames/s",
-                redPixelCount, largestRegionPixels, largestVerdict,
-                target.found ? "YES" : (target.held ? "holding" : "NO"), fps);
+  Serial.printf("Seen in %d%% of frames (missed mostly: %s) | Red pixels: %d | Largest region: %d (%s) | Detected: %s | %.1f frames/s | radio ch %d, %lu sent",
+                seenPercent, mainMissReason, redPixelCount, largestRegionPixels, largestVerdict,
+                target.found ? "YES" : (target.held ? "holding" : "NO"), fps, radioChannel, (unsigned long)packetsSent);
   if (target.found) {
     int dx, dy, size;
     armNumbers(dx, dy, size);
-    Serial.printf(" | Centre: (%d, %d) | to arm: dx %d dy %d size %d",
-                  (int)lroundf(target.region.cx), (int)lroundf(target.region.cy), dx, dy, size);
+    Serial.printf(" | dx %d dy %d size %d (cut window %d-%d)%s%s", dx, dy, size, cutSizeMin(), cutSizeMax(),
+                  fruitBadlyClipped() ? " | cut off at two edges" : (fruitClipped() ? " | off one edge" : ""),
+                  cutNow ? " | CUT" : "");
   }
   Serial.println();
 }
@@ -597,6 +844,8 @@ void processNextFrame(bool forceSnapshot) {
   detectTomato(fb);
   measurePicture(fb);
   frameCounter++;
+  updateStats();
+  updateCutState();
   sendToArm();
   countFrame();
 
@@ -615,6 +864,29 @@ void processNextFrame(bool forceSnapshot) {
 // WEB PAGE AND DATA
 // =====================================================
 
+// The JPEG for the page is built in this buffer (allocated once at start-up). A 160x120 picture is about 5-15 KB.
+struct JpegSink { uint8_t* buf; size_t cap; size_t len; bool overflow; };
+uint8_t* jpegBuf     = nullptr;
+size_t   jpegBufSize = 0;
+
+static size_t jpegCollect(void* arg, size_t index, const void* data, size_t len) {
+  JpegSink* sink = (JpegSink*)arg;
+  if (sink->len + len > sink->cap) { sink->overflow = true; return 0; }
+  memcpy(sink->buf + sink->len, data, len);
+  sink->len += len;
+  return len;
+}
+
+void allocateJpegBuffer() {
+  const size_t sizes[3] = {48 * 1024, 24 * 1024, 12 * 1024};
+  for (int i = 0; i < 3 && jpegBuf == nullptr; i++) {
+    jpegBuf = (uint8_t*)(psramFound() ? ps_malloc(sizes[i]) : malloc(sizes[i]));
+    if (jpegBuf != nullptr) jpegBufSize = sizes[i];
+  }
+  if (jpegBuf == nullptr) Serial.println("WARNING: no memory for the JPEG picture, the page will not show video");
+  else Serial.printf("JPEG buffer: %u KB in %s\n", (unsigned)(jpegBufSize / 1024), psramFound() ? "PSRAM" : "internal RAM");
+}
+
 void handleCapture() {
   pageEverAsked = true;
   lastPageRequestMs = millis();
@@ -631,26 +903,33 @@ void handleCapture() {
   view.height = IMAGE_HEIGHT;
   view.format = PIXFORMAT_RGB565;
 
-  uint8_t* jpegBuffer = nullptr;
-  size_t jpegLength = 0;
-  const bool success = frame2jpg(&view, JPEG_QUALITY, &jpegBuffer, &jpegLength);
+  if (jpegBuf == nullptr) {
+    server.send(500, "text/plain", "No memory for the JPEG picture (see the Serial Monitor at start-up)");
+    return;
+  }
 
-  if (!success || jpegBuffer == nullptr || jpegLength == 0) {
-    if (jpegBuffer != nullptr) free(jpegBuffer);
+  // Encode into our own buffer, piece by piece. (frame2jpg would ask for a 128 KB block every time, which fails
+  // when PSRAM is off or memory is short: "to_jpg: JPG buffer malloc failed".) Too big for the buffer: try lower quality.
+  JpegSink sink = { jpegBuf, jpegBufSize, 0, false };
+  bool success = frame2jpg_cb(&view, JPEG_QUALITY, jpegCollect, &sink) && !sink.overflow;
+  if (!success) {
+    sink.len = 0;
+    sink.overflow = false;
+    success = frame2jpg_cb(&view, 50, jpegCollect, &sink) && !sink.overflow;
+  }
+  if (!success || sink.len == 0) {
     server.send(500, "text/plain", "JPEG conversion failed");
     return;
   }
 
   server.sendHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-  server.setContentLength(jpegLength);
+  server.setContentLength(sink.len);
   server.send(200, "image/jpeg", "");
 
   WiFiClient client = server.client();
-  const size_t written = client.write(jpegBuffer, jpegLength);
-  free(jpegBuffer);
-
-  if (written != jpegLength) {
-    Serial.printf("Warning: JPEG write incomplete (%u / %u bytes)\n", (unsigned int)written, (unsigned int)jpegLength);
+  const size_t written = client.write(jpegBuf, sink.len);
+  if (written != sink.len) {
+    Serial.printf("Warning: JPEG write incomplete (%u / %u bytes)\n", (unsigned int)written, (unsigned int)sink.len);
   }
 }
 
@@ -663,17 +942,27 @@ void handleData() {
   const Region& r = target.region;
 
   String json;
-  json.reserve(460);
+  json.reserve(700);
   json = "{";
   json += "\"detected\":";
   json += target.found ? "true" : "false";
   json += ",\"held\":";
   json += target.held ? "true" : "false";
+  json += ",\"cut\":";
+  json += (target.found && cutNow) ? "true" : "false";
   json += ",\"x\":" + String((int)lroundf(r.cx));
   json += ",\"y\":" + String((int)lroundf(r.cy));
   json += ",\"dx\":" + String(dx);
   json += ",\"dy\":" + String(dy);
+  json += ",\"ex\":" + String(target.found ? dx - aimX : 0);
+  json += ",\"ey\":" + String(target.found ? dy - aimY : 0);
   json += ",\"size\":" + String(size);
+  json += ",\"cutSize\":" + String(cutSizeMin());
+  json += ",\"cutSizeMax\":" + String(cutSizeMax());
+  json += ",\"aimX\":" + String(aimX);
+  json += ",\"aimY\":" + String(aimY);
+  json += ",\"clipped\":";
+  json += fruitBadlyClipped() ? "true" : "false";
   json += ",\"pixels\":" + String(r.count);
   json += ",\"redPixels\":" + String(redPixelCount);
   json += ",\"largestRegion\":" + String(largestRegionPixels);
@@ -686,10 +975,68 @@ void handleData() {
   json += ",\"washed\":" + String(washedOutPercent);
   json += ",\"ae\":" + String(aeSupported ? aeLevel : 99);       // 99 = this camera has no exposure-level control
   json += ",\"net\":\"" + netNote + "\"";
+  json += ",\"link\":\"" + linkText() + "\"";
+  json += ",\"seen\":" + String(seenPercent);
+  json += ",\"why\":\"" + String(mainMissReason) + "\"";
+  json += ",\"sens\":" + String(sensitivity);
   json += "}";
 
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", json);
+}
+
+// "Set cut point here": the arm has been jogged so the open blades are round the stem. Remember how the fruit looks
+// from here. Works at once; prints lines to paste into the settings so it survives a restart.
+void handleSetCut() {
+  String msg;
+  if (!target.found) {
+    msg = "No tomato in view - nothing set.";
+  } else if (fruitBadlyClipped()) {
+    msg = "The tomato is cut off by two edges of the picture - nothing set. Move it more into view.";
+  } else {
+    int dx, dy, size;
+    armNumbers(dx, dy, size);
+    aimX = dx;
+    aimY = dy;
+    cutSize = size;
+    cutRun = 0;
+    msg = "Cut point set: aim " + String(aimX) + ", " + String(aimY) + ", size " + String(cutSize) + " (cuts between " +
+          String(cutSizeMin()) + " and " + String(cutSizeMax()) + "). Paste the lines from the Serial Monitor into the sketch to keep it.";
+    Serial.println("CUT POINT SET - paste these over the matching lines in the settings to keep it after a restart:");
+    Serial.printf("const int AIM_X_PERMILLE          = %d;\n", aimX);
+    Serial.printf("const int AIM_Y_PERMILLE          = %d;\n", aimY);
+    Serial.printf("const int CUT_SIZE_PERMILLE       = %d;\n", cutSize);
+  }
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "text/plain", msg);
+}
+
+// "Cut closer" (/cutsize?step=1) / "Cut further" (/cutsize?step=-1): the size the fruit must reach before the cut.
+void handleCutSize() {
+  const int step = server.hasArg("step") ? clampInt(server.arg("step").toInt(), -1, 1) : 0;
+  if (step != 0) {
+    cutSize = clampInt(cutSize * (100 + step * CLOSER_STEP_PERCENT) / 100, 50, 900);
+    cutRun = 0;
+    Serial.printf("Cut size now %d (cuts between %d and %d). To keep it, paste:\nconst int CUT_SIZE_PERMILLE       = %d;\n",
+                  cutSize, cutSizeMin(), cutSizeMax(), cutSize);
+  }
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "text/plain", "Cut size " + String(cutSize) + " (cuts between " + String(cutSizeMin()) + " and " +
+                                 String(cutSizeMax()) + "). Paste CUT_SIZE_PERMILLE = " + String(cutSize) + " into the sketch to keep it.");
+}
+
+// /sens?step=1 = more sensitive, /sens?step=-1 = less. Works at once; prints the line to paste in to keep it.
+void handleSens() {
+  const int step = server.hasArg("step") ? clampInt(server.arg("step").toInt(), -1, 1) : 0;
+  sensitivity = clampInt(sensitivity + step, -4, 6);
+  applySensitivity();
+  Serial.printf("Sensitivity %d: red >= %d, red/green >= %d%%, red/blue >= %d%%, region >= %d pixels, fill >= %.2f. "
+                "To keep it, paste:  const int       SENSITIVITY     = %d;\n",
+                sensitivity, minRedChannel, redOverGreen, redOverBlue, minRedPixels, minFill, sensitivity);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "text/plain", "Sensitivity " + String(sensitivity) + " (red/green at least " + String(redOverGreen) +
+                                 "%, region at least " + String(minRedPixels) + " pixels). Paste SENSITIVITY = " +
+                                 String(sensitivity) + " into the sketch to keep it.");
 }
 
 // Applies aeLevel to the camera. Returns false if the camera driver has no exposure-level control.
@@ -753,8 +1100,27 @@ const char webpage[] PROGMEM = R"rawliteral(
   <div class="panel">
     <h2>Live Camera Feed</h2>
     <img id="camera" alt="Camera feed">
-    <div class="small">Green box = the fruit being reported to the arm, crosshair = its centre. Yellow box = fruit lost a moment ago.</div>
-    <div class="small">Use even lighting and a non-red background.</div>
+    <div class="small">Green box = the tomato being reported to the arm, crosshair = its centre. Yellow box = lost a moment ago.</div>
+    <div class="small">Cyan cross = aim point. The box turns magenta while the cut command is being sent.</div>
+  </div>
+
+  <div class="panel">
+    <h2>Arm Link</h2>
+    <div class="data" id="cutStatus">-</div>
+    <div class="data">From the aim point: ex <span id="ex">0</span> | ey <span id="ey">0</span></div>
+    <div class="data">Size <span id="size2">0</span> (cuts between <span id="cutSize">0</span> and <span id="cutSizeMax">0</span>)</div>
+    <div class="data">Aim point: <span id="aim">-</span></div>
+    <div class="data"><button onclick="setCut()">Set cut point here</button></div>
+    <div class="data"><button onclick="cutSize(-1)">Cut further</button><button onclick="cutSize(1)">Cut closer</button></div>
+    <div class="small" id="setCutMsg"></div>
+    <div class="small"><span id="link">-</span></div>
+    <h2>Detection reliability</h2>
+    <div class="data">Tomato seen in <span id="seen">0</span>% of frames (last 2 s)</div>
+    <div class="data">When missed, mostly: <span id="why">-</span></div>
+    <div class="small" id="whyHint"></div>
+    <div class="data"><button onclick="sens(-1)">Less sensitive</button><span id="sensLevel">0</span><button onclick="sens(1)">More sensitive</button></div>
+    <div class="small">With the tomato where the arm stops to look, aim for 80% or more. Raise the sensitivity a step at a time; if red things that are NOT tomatoes start being detected, go back one step.</div>
+    <div class="small">To teach the cut point: jog the arm until the open scissors are round the stem just above the fruit, type <b>back 25</b> in the arm's Serial Monitor, then press the button.</div>
   </div>
 
   <div class="panel">
@@ -773,7 +1139,7 @@ const char webpage[] PROGMEM = R"rawliteral(
     <h2>Detection Diagnostics</h2>
     <div class="data" id="status">Waiting for camera...</div>
     <div class="data">Centre (pixels): <span id="x">0</span>, <span id="y">0</span></div>
-    <div class="data">Sent to arm: dx <span id="dx">0</span> | dy <span id="dy">0</span> | size <span id="size">0</span></div>
+    <div class="data">From the picture centre: dx <span id="dx">0</span> | dy <span id="dy">0</span> | size <span id="size">0</span></div>
     <div class="data">Total red pixels: <span id="redPixels">0</span></div>
     <div class="data">Largest red region: <span id="largestRegion">0</span> (<span id="verdict">-</span>)</div>
     <div class="data">Region fill ratio: <span id="fillRatio">0</span></div>
@@ -790,6 +1156,40 @@ const char webpage[] PROGMEM = R"rawliteral(
     let previousURL = null;
 
     function set(id, value) { document.getElementById(id).textContent = value; }
+
+    async function sens(step) {
+      try {
+        const r = await fetch("/sens?step=" + step, { cache: "no-store" });
+        set("setCutMsg", await r.text());
+      }
+      catch (error) { set("setCutMsg", "Could not reach the camera board"); }
+    }
+
+    const WHY_HINTS = {
+      "no red at all": "Nothing passes the colour test: picture too bright (washed out) or too dark? Check Picture Brightness, then try More sensitive.",
+      "too few red pixels": "Only a small patch passes the colour test: tomato far away, or its colour is borderline. Try More sensitive.",
+      "box too small": "The tomato looks very small: it is far away. Move the sweep closer to the plants.",
+      "covers too much of the picture": "Something red fills most of the picture (too close, or a red background).",
+      "too sparse (fill ratio)": "The red patch is broken up (shine on the fruit, or leaves in front). Try More sensitive.",
+      "wrong shape (too long and thin)": "The red patch is long and thin: part of the fruit hidden, or it is not a tomato.",
+      "-": ""
+    };
+
+    async function setCut() {
+      try {
+        const r = await fetch("/setcut", { cache: "no-store" });
+        set("setCutMsg", await r.text());
+      }
+      catch (error) { set("setCutMsg", "Could not reach the camera board"); }
+    }
+
+    async function cutSize(step) {
+      try {
+        const r = await fetch("/cutsize?step=" + step, { cache: "no-store" });
+        set("setCutMsg", await r.text());
+      }
+      catch (error) { set("setCutMsg", "Could not reach the camera board"); }
+    }
 
     async function exposure(step) {
       try { await fetch("/cam?ae=" + step, { cache: "no-store" }); }
@@ -818,8 +1218,20 @@ const char webpage[] PROGMEM = R"rawliteral(
         else if (data.held) { status.textContent = "HOLDING LAST POSITION"; status.style.color = "#ffd34d"; }
         else { status.textContent = "NO QUALIFYING RED OBJECT"; status.style.color = "#ff7777"; }
 
+        const cut = document.getElementById("cutStatus");
+        if (data.cut) { cut.textContent = "CUT - close the scissors"; cut.style.color = "#ff66ff"; }
+        else if (data.detected && data.clipped) { cut.textContent = "Tomato cut off by two edges of the picture - no cut"; cut.style.color = "#ffd34d"; }
+        else if (data.detected && data.size > data.cutSizeMax) { cut.textContent = "Too close - no cut"; cut.style.color = "#ffd34d"; }
+        else if (data.detected) { cut.textContent = "Tomato found - scissors open, tracking"; cut.style.color = "#00ff88"; }
+        else { cut.textContent = "No tomato"; cut.style.color = "#bbbbbb"; }
+
         set("x", data.x); set("y", data.y);
         set("dx", data.dx); set("dy", data.dy); set("size", data.size);
+        set("ex", data.ex); set("ey", data.ey); set("size2", data.size); set("cutSize", data.cutSize);
+        set("cutSizeMax", data.cutSizeMax); set("aim", data.aimX + ", " + data.aimY);
+        set("link", data.link);
+        set("seen", data.seen); set("why", data.why); set("sensLevel", " sensitivity " + data.sens + " ");
+        set("whyHint", WHY_HINTS[data.why] || "");
         set("redPixels", data.redPixels);
         set("largestRegion", data.largestRegion);
         set("verdict", data.verdict);
@@ -933,9 +1345,31 @@ void startServerOnce() {
   Serial.println("Webserver started");
 }
 
+// Our own network on a fixed channel. The station side stays switched on (unconnected) so the radio link keeps
+// the same interface in every mode.
+void startOwnNetwork() {
+  WiFi.setAutoReconnect(false);
+  if (WiFi.getMode() & WIFI_MODE_STA) WiFi.disconnect();
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.setSleep(false);
+  WiFi.softAP(OWN_NETWORK_NAME, OWN_NETWORK_PASSWORD, OWN_NETWORK_CHANNEL);
+  espnowStart();                         // does nothing if it is already running
+  espnowAddPeer();
+  netState = NET_OWN;
+  const String ip = WiFi.softAPIP().toString();
+  netNote = "Own network: join " + String(OWN_NETWORK_NAME) + " (channel " + String(OWN_NETWORK_CHANNEL) +
+            "), page at http://" + ip + "/";
+  Serial.printf("Made network '%s' (password %s, channel %d). Open http://%s/\n",
+                OWN_NETWORK_NAME, OWN_NETWORK_PASSWORD, OWN_NETWORK_CHANNEL, ip.c_str());
+  startServerOnce();
+}
+
 void startNetwork() {
+  WiFi.persistent(false);                // don't wear the flash saving Wi-Fi settings
+  if (!USE_HOTSPOT) { startOwnNetwork(); return; }
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
+  espnowStart();
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   netState = NET_TRYING;
   netStartMs = millis();
@@ -943,8 +1377,19 @@ void startNetwork() {
   Serial.printf("Joining Wi-Fi '%s' in the background ...\n", WIFI_SSID);
 }
 
-// Called from loop(): notices when the hotspot was joined, or gives up and makes a network of its own.
+// Called from loop(): keeps the channel number up to date, notices when the hotspot was joined, or gives up and makes
+// a network of its own.
 void serviceNetwork() {
+  if (millis() - lastChannelCheckMs >= 500) {
+    lastChannelCheckMs = millis();
+    uint8_t ch = 0;
+    wifi_second_chan_t second;
+    if (esp_wifi_get_channel(&ch, &second) == ESP_OK && ch != radioChannel) {
+      radioChannel = ch;
+      if (espnowReady) Serial.printf("Radio link now on channel %d (the motion board follows by itself)\n", ch);
+    }
+  }
+
   if (netState != NET_TRYING) return;
 
   if (WiFi.status() == WL_CONNECTED) {
@@ -958,15 +1403,8 @@ void serviceNetwork() {
 
   if (millis() - netStartMs > WIFI_CONNECT_TIMEOUT_MS) {
     if (FALLBACK_TO_OWN_NETWORK) {
-      WiFi.disconnect();
-      WiFi.mode(WIFI_AP);
-      WiFi.softAP(OWN_NETWORK_NAME, OWN_NETWORK_PASSWORD);
-      netState = NET_OWN;
-      const String ip = WiFi.softAPIP().toString();
-      netNote = "Own network: join " + String(OWN_NETWORK_NAME) + ", page at http://" + ip + "/";
-      Serial.printf("Could not join '%s'. Made network '%s' (password %s). Open http://%s/\n",
-                    WIFI_SSID, OWN_NETWORK_NAME, OWN_NETWORK_PASSWORD, ip.c_str());
-      startServerOnce();
+      Serial.printf("Could not join '%s'.\n", WIFI_SSID);
+      startOwnNetwork();
     } else {
       netState = NET_NONE;
       netNote = "No Wi-Fi (could not join the hotspot)";
@@ -983,15 +1421,17 @@ void setup() {
   Serial.begin(115200);
   delay(1000);
   Serial.println();
-  Serial.println("Starting Tomato Vision System");
+  Serial.println("Starting Tomato Vision System (wireless arm link)");
 
-  if (LINK_ENABLED) Serial1.begin(LINK_BAUD, SERIAL_8N1, PIN_LINK_RX, PIN_LINK_TX);
+  if (WIRED_LINK_ENABLED) Serial1.begin(LINK_BAUD, SERIAL_8N1, PIN_LINK_RX, PIN_LINK_TX);
 
   initialiseCamera();
 
   snapshot = (uint8_t*)(psramFound() ? ps_malloc(TOTAL_PIXELS * 2) : malloc(TOTAL_PIXELS * 2));
   if (snapshot == nullptr) Serial.println("WARNING: no memory for the page picture, the page will not show video");
+  allocateJpegBuffer();
 
+  applySensitivity();
   chooseByteOrder();
 
   server.on("/", HTTP_GET, []() {
@@ -1000,6 +1440,9 @@ void setup() {
   server.on("/capture", HTTP_GET, handleCapture);
   server.on("/data", HTTP_GET, handleData);
   server.on("/cam", HTTP_GET, handleCam);
+  server.on("/setcut", HTTP_GET, handleSetCut);
+  server.on("/cutsize", HTTP_GET, handleCutSize);
+  server.on("/sens", HTTP_GET, handleSens);
 
   startNetwork();                        // does not wait: the frame loop below starts straight away
   fpsWindowStart = millis();

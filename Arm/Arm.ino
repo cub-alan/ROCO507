@@ -1,104 +1,100 @@
 /*
-  Vertical-farm harvester - ZERO, RECENTRE, then SCAN FOR TOMATOES (interruptible, resumes where it left off)
+  Vertical-farm harvester - ZERO, SCAN, then TRACK THE TOMATO, MOVE UP TO IT AND CUT (wireless camera link)
   ESP32 WROOM + 3x DRV8825 + PCA9685 + 2x MG996R + 3 limit switches
-  + camera board (XIAO ESP32S3 Sense running harvester_vision or harvester_vision_web) on a serial wire.
+  + camera board (XIAO ESP32S3 Sense running tomato_vision_wireless) over the air (ESP-NOW). No camera wire.
 
-  This is arm_zero (same zeroing, limits, recentring, jog commands and settings) with a scan pattern added.
+  This is arm_scan (same zeroing, limits, recentring, jog commands, scan pattern and settings) with:
+    - the serial wire from the camera replaced by ESP-NOW radio packets,
+    - the placeholder pick replaced by a real one.
   No stepper library: STEP and DIR pulses are made directly in this sketch. Servos: Adafruit PWM Servo Driver.
-  Put this file in a folder called arm_scan.
+  Put this file in a folder called arm_track_cut.
 
-  THE SCAN PATTERN (after zeroing and recentring, if SCAN_AFTER_ZERO = true, or type scan)
-    At each height in SCAN_LEVELS_MM the arm visits each pose in VIEWS (as supplied: look RIGHT, then LEFT;
-    J1, J2 and the wrist move together so the camera on the wrist faces each side in turn),
-    stopping at each for DWELL_MS so the camera can look. Then Z moves up to the next height and it does the
-    same, the other way round (right, then left), so it never swings across for nothing. After the top height
-    it goes back to the start and repeats (SCAN_LOOP), or stops.
-    The camera is watched the whole time, while moving and while stopped.
+  THE SWEEP
+    At each height in SCAN_LEVELS_MM: J1 centred, J2 and the wrist at their limits to look at the RIGHT side, hold
+    DWELL_MS (3 s) while the camera checks for red; then the same for the LEFT side. Then the arm centres, Z moves up
+    to the next height, and both sides are checked again. After the top height: all joints centred, scissors closed,
+    Z back down to zero, wait PASS_PAUSE_MS, and the next pass starts.
 
-  WHEN A TOMATO IS SEEN
-    1. The move slows to a stop (or the pause ends) and the arm stays still while the camera checks again
-       (CONFIRM_FRAMES in a row). A false alarm is ignored for FALSE_ALARM_HOLDOFF_MS and the scan carries on.
-    2. pickTomato() runs. FOR NOW IT IS A PLACEHOLDER: it reports what the camera sees and waits a moment.
-       The real pick (centre on the fruit, approach, cut, drop) goes in there later.
-    3. The arm goes back to exactly where it was stopped, then carries on with the pattern from there.
-    4. If the same view keeps finding tomatoes it moves on after MAX_PICKS_PER_VIEW, so it never gets stuck.
+  WHEN RED IS SPOTTED (or when you type pick)
+    1. The arm stops, checks the red is really there, and OPENS the scissors.
+    2. Look, move, look, move ... using Z, J1, J2 and the wrist, it brings the blades over and above the tomato:
+       each look the camera measures where the tomato is (its known size, BALL_DIAMETER_MM, is the ruler), the arm
+       model works out a camera position nearer to it and pointing at it, and the joints move a small step there.
+       J1 swings the whole arm out, so it does most of the reaching. While still far off, the blades are kept
+       APPROACH_LIFT_MM higher than the cut point, so they come in above the fruit.
+       At the very first pick it nudges J1 and the wrist to find which way the wrist turns and whether the picture
+       is mirrored (it prints two lines to paste into WRIST_TURN / LATERAL_SIGN to skip that next time).
+    3. The camera board sends the CUT command when the tomato sits on the TAUGHT cut point. The blades only reach a
+       little past the camera, so that point is taught CUT_PUSH_MM short of the stem (see below). The arm then
+       pushes CUT_PUSH_MM straight in (blades onto the stem), CLOSES the scissors, RELEASES them, and backs out
+       CUT_PUSH_MM again.
+    4. It checks for red where the tomato was. Still there = not cut: it lines up and cuts again, up to three cuts
+       in all (CUT_RETRIES = 2). Gone = cut.
+    5. Then the arm goes back to exactly where it was in the sweep and carries on.
+    It also gives up on a tomato (and carries on) if it loses sight of it, it is out of reach, or PICK_TIMEOUT_MS
+    passes. The last line printed says why.
 
-  TESTING WITHOUT THE CAMERA: while it scans, type t (and Enter) to pretend a tomato has been seen.
-  Any other key pauses the scan. Then: scan = carry on from where it paused, scan restart = start again.
+  TEACHING THE CUT POINT (once, with the camera page open)
+    1. Hang the tomato the way it will hang. Jog the arm (z, j1, j2, wrist) until the OPEN blades are round the
+       stem just above the fruit, the stem deep in the blades.
+    2. Type  back 25  (the same number as CUT_PUSH_MM): the camera moves 25 mm straight back.
+    3. Press "Set cut point here" on the camera page.
+    From then on the arm lines up on that spot and pushes the last 25 mm in to cut.
 
-  CAMERA WIRING: XIAO D1 (GPIO2) -> WROOM GPIO16 (RX2), GND <-> GND. Lines: V,<frame>,<found>,<dx>,<dy>,<size>,<red>
-  If no camera data arrives, the scan still runs (and t still works); it says so at the start.
+  FIRST TIME: CHECK IN THIS ORDER (hand near the motor power switch)
+    1. Both boards on. This one prints "Camera link: hearing the camera board on channel N" within a few seconds.
+       If not: same LINK_ID in both sketches? ESPNOW_ENABLED true on the camera board?
+    2. Type camera. Move the tomato: ex goes + when it moves right, ey goes + when it moves down, size grows as it
+       comes closer. The printed distance should roughly match a ruler: if not, measure BALL_DIAMETER_MM properly,
+       then adjust CAMERA_HFOV_DEG (distance too SHORT -> lower it).
+    3. MEASURE STRAIGHT (the pick works everything out from it): type straight. The arm goes to what the model
+       calls dead straight out from the lead screw. If it isn't (look from above), jog j1 / j2 / wrist until link 1,
+       link 2 and the camera are in one straight line, then type set straight and paste the three lines it prints.
+       Then go right / go left and type where each time: the direction it prints for the camera should match where
+       the camera really points (0 = straight out, +90 = left, -90 = right). If not, the pick will steer badly.
+    4. Jog the arm so the camera faces the tomato about 20 cm away, then type pick. The first time it nudges J1
+       and the wrist and prints which way the wrist turns and whether the picture is mirrored, with the two lines
+       to paste in to skip that next time. Then one line per look with the J1 / J2 / wrist move it chose.
+       Tomato low but Z goes up? flip VERTICAL_SIGN. If it stops, the last line says why.
+    5. Then scan (or reset: it scans by itself after zeroing).
 
-  ON RESET (after a 3 s pause so you can get a hand near the motor power switch)
-  Each part is zeroed AND moved to its centre before the next part does anything, in SEQUENCE order.
-  As supplied:
-    1. Wrist     zero at 1500 us, swing to its min (750) and max (2250), then back to its centre (1500)
-    2. Scissors  zero at 1500 us, then CLOSE (1800 us) and stay closed
-    3. Joint 2   find its switch, back off, touch again slowly, back off 3 deg = zero; then go to its centre
-    4. Joint 1   the same, then its centre
-    5. Z         the same (3 mm), then stays at zero (CENTER_Z = false; true = go to the middle)
-  If any part fails, everything after it is left alone. Positive = away from each switch:
+  THE ZEROING, THE COMMANDS AND THE LIMITS work exactly as in arm_scan.
+
+  ON RESET (after a 3 s pause): wrist, scissors (closed), joint 2, joint 1, Z are zeroed and moved, in SEQUENCE
+  order. Positive = away from each switch:
          Z : zero at the base,              positive = up
          J1: zero at the anticlockwise end, positive = clockwise
-         J2: zero at the clockwise end,     positive = anticlockwise
-  Z goes last, so the arm swings at whatever height the carriage was left: make sure nothing is in its way.
-  CENTER_AFTER_ZERO = false skips all the "then move" parts (each part just zeros).
+         J2: zero at the anticlockwise end, positive = clockwise   (checked on the arm, seen from above)
 
-  THEN TYPE IN THE SERIAL MONITOR (115200 baud, any line-ending setting works)
-    zero           run the whole sequence again
-    zero j2        zero (and centre) one part only: z, j1, j2, wrist or grip
-    zero servos    zero (and move) both servos only
-    center         move everything to the centre of its limits (center j1 / center wrist = one part)
-    switches       show each limit switch live (PRESSED / released) until you type something.
-                   Use it with the motor power off and move each joint onto its switch by hand.
-    where          show what has been zeroed, the switch states and the servo positions
-    scan           start the scan pattern, or carry on from where it was paused
-    scan restart   start the scan pattern from the beginning
-    camera         show what the camera board is reporting, live, until you type something
-    go left        move J1, J2 and the wrist together to the "left" view (at the current height)
-    view left      record where J1, J2 and the wrist are now as the "left" view (same for right)
-    views          print the views as lines to paste into the settings
-    help
-
-  FINDING THE LIMITS (after zeroing)
-    z 10   z -5    move Z up / down 10 / 5 mm         z to 120       go to 120 mm above zero
-    j1 15  j1 -5   turn joint 1 by 15 / -5 deg        j1 to 90       go to 90 deg from zero
-    j2 15          (same for joint 2)
-    wrist 50       move the wrist 50 us                wrist to 1500  (same for grip)
-    max z          record where Z is now as its maximum (same for j1, j2)
-    min wrist      record where the wrist is now as its minimum   max wrist   its maximum
-    min grip       record the scissors' widest open    max grip    fully closed (never above 1800)
-                   (the scissors go to their max = closed after zeroing)
-    limits         print the limits found so far, as lines to paste into the settings
-  How: zero, then for each part creep towards its far end in small moves (z 5, j1 2, wrist 20 ...).
-  Stop a few mm / degrees before anything hits a hard stop or the frame: there is no switch at that end.
-  Type max (or min) there. When all are done, type limits, paste the lines over the ones in the settings,
-  and upload. With CENTER_AFTER_ZERO = true each part moves to its centre straight after zeroing.
-  Moves are allowed from zero up to each axis's full travel (Z 270 mm, joints 180 deg) and over each
-  servo's whole range, so you can go past the limits while finding them. The limits set where "center" goes.
-
-  TO STOP: send any character while a stepper is moving. It stops at once and the zeroing is cancelled
-  (that axis is then NOT zeroed). Fix whatever was wrong, then type zero.
-
-  SETTINGS TO CHECK FIRST
-    - STEPPERS_ON / SERVOS_ON: turn a part off to zero only the other (its code stays in place).
-    - MICROSTEPS (16 as supplied = M2 on each DRV8825 wired to 3.3 V) must match the wiring, same as in
-      stepper_terminal_test. At full steps joint 2 moves in visible 1.8 deg jerks.
-    - *_DIR_INVERT: each axis must move TOWARDS its switch while searching. If one runs away from it,
-      cut the motor power and flip that flag. They match stepper_terminal_test (J2 flipped).
-    - HOME_Z / HOME_J1 / HOME_J2: set only one true for the very first run, then the next.
-    - SEQUENCE: the order the parts are done in. WRIST_SWEEP: false = the wrist just centres.
-    If a switch is never found, the axis gives up after 1.5x its full travel (SEARCH_MARGIN) and says so.
-    - Z_FAST / J1_FAST / J2_FAST set how quickly each axis searches for its switch.
+  COMMANDS (Serial Monitor, 115200 baud, any line-ending setting)
+    scan / scan restart    start or carry on scanning / start from the beginning
+    pick                   track, approach and cut the tomato the camera sees now, from where the arm is
+    camera                 show what the camera board reports, live (ex, ey, size, distance, cut, channel)
+    where                  what is zeroed, switches, servos, and where the camera is and which way it points
+    back MM / forward MM   move the camera straight back / forward (used when teaching the cut point)
+    straight / set straight   check / measure the arm's straight position (the pick's geometry depends on it)
+    go left / view left / views     move to / teach / print the scan views
+    zero, zero j2, zero servos, center, center j1, switches, help
+    z 10, j1 15, j2 -5, wrist 50, grip 20 (relative) or  j1 to 90 (absolute)
+    max z, min wrist, limits ...    finding the limits, as in arm_zero
+  While it scans: t = pretend a tomato was seen, any other key = pause.
+  TO STOP: send any character while something is moving.
 
   HARDWARE (same as the other harvester sketches)
     - DRV8825: RESET and SLEEP tied together AND to 3.3 V, ENABLE unconnected, VMOT 8.2-45 V with 100 uF,
-      Vref about 0.4 V. Share GND between the ESP32, the drivers and the motor supply.
+      Vref about 0.4 V. MICROSTEPS 16 = M2 to 3.3 V. Share GND between the ESP32, the drivers and the motor supply.
     - Limit switch boards: signal + GND only (VCC removed); the internal pull-ups do the rest.
     - Servos on their own 5-6 V supply to the PCA9685 V+ terminal. PCA9685 VCC to 3.3 V. Shared GND.
+    - The radio makes the WROOM draw short current peaks: power it from a supply that can take them (USB is fine).
+    - No wire is needed between the two boards any more (GPIO16 is free).
+
+  BOARD: "ESP32 Dev Module" (ESP32 board package 2.x or 3.x). LIBRARY: Adafruit PWM Servo Driver Library.
 */
 
 #include <Wire.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
 #include <Adafruit_PWMServoDriver.h>
 
 // ============================== SETTINGS ==============================
@@ -122,15 +118,12 @@ const uint8_t PIN_J1_STEP = 27, PIN_J1_DIR = 26;   // driver 2: SCARA joint 1
 const uint8_t PIN_J2_STEP = 4,  PIN_J2_DIR = 2;    // driver 3: SCARA joint 2
 
 const uint8_t PIN_LIM_Z  = 14;   // switch 1: base
-const uint8_t PIN_LIM_J1 = 13;   // joint 1 switch, anticlockwise end   (was 12: the J1/J2 pins were swapped)
-const uint8_t PIN_LIM_J2 = 12;   // joint 2 switch, clockwise end       (was 13)
+const uint8_t PIN_LIM_J1 = 13;   // joint 1 switch, anticlockwise end
+const uint8_t PIN_LIM_J2 = 12;   // joint 2 switch, clockwise end
 const uint8_t LIMIT_PRESSED_LEVEL = LOW;   // pin --- switch --- GND with the internal pull-up
 
 // ---- Mechanics ----
-// MICROSTEPS must match how M0-M2 are wired on ALL THREE DRV8825s. Set to 16 for smooth, quiet motion:
-//   wire M2 to 3.3 V and leave M0 and M1 unconnected (they have internal pull-downs).
-//   M0 M1 M2:  L L L = 1 (full, jerky)   H H L = 8   L L H = 16   H L H = 32
-// If this number and the wiring disagree, every move is the wrong size (and zeroing gives up too early).
+// MICROSTEPS must match how M0-M2 are wired on ALL THREE DRV8825s (16 = M2 to 3.3 V, M0 and M1 unconnected).
 const int   MICROSTEPS         = 16;
 const float FULL_STEPS_PER_REV = 200.0f;   // 1.8 degree motors
 const float Z_LEAD_MM          = 8.0f;
@@ -144,8 +137,6 @@ const float SEARCH_MARGIN = 1.5f;
 const bool Z_DIR_INVERT = false, J1_DIR_INVERT = false, J2_DIR_INVERT = true;
 
 // ---- Zeroing speeds, in mm/s (Z) or deg/s of the joint (J1, J2). These do NOT depend on MICROSTEPS. ----
-// FAST = the search for the switch, SLOW = the careful second touch. Raise FAST to zero quicker; if a motor
-// stalls (buzzes without turning) or skips, lower it again. These are half the previous version's speeds.
 const float Z_FAST  = 6.0f,  Z_SLOW  = 1.5f,  Z_BACKOFF_MM   = 3.0f;
 const float J1_FAST = 30.0f, J1_SLOW = 7.5f,  J1_BACKOFF_DEG = 3.0f;
 const float J2_FAST = 30.0f, J2_SLOW = 7.5f,  J2_BACKOFF_DEG = 3.0f;
@@ -153,7 +144,7 @@ const float BACKOFF_SPEED_FACTOR = 1.0f;   // the final back-off runs at FAST x 
 
 // ---- Ramp (in FULL steps, multiplied by MICROSTEPS for you) ----
 const float START_SPEED   = 40.0f;   // full steps/s: every move starts at no more than this
-const float DEFAULT_ACCEL = 400.0f;  // full steps/s per second (was 200: reaches the fast speed sooner)
+const float DEFAULT_ACCEL = 400.0f;  // full steps/s per second
 
 // ---- Pulse timing for the DRV8825 ----
 const uint32_t STEP_PULSE_US = 5;    // STEP high time (needs at least 1.9 us)
@@ -170,60 +161,114 @@ const float WRIST_ZERO_US  = 1500.0f;     // 90 deg = straight ahead
 const float GRIP_ZERO_US   = 1500.0f;     // open
 const float SERVO_SPEED_US_S = 750.0f;    // servo moves are ramped at this, about 90 deg per second
 
-// ---- Limits: how far each part may move. Measured on the arm on 10 Dec 2026 with the jog commands.
-//      To re-measure: jog, use max / min, type "limits" and paste the lines it prints over these. ----
+// ---- Limits: how far each part may move. Measured on the arm on 10 Dec 2026 with the jog commands. ----
 const float Z_MAX_MM     = 250.0f;    // highest the carriage should go above zero
 const float J1_MAX_DEG   = 180.0f;    // furthest joint 1 should turn (clockwise) from its zero
-const float J2_MAX_DEG   = 175.0f;    // furthest joint 2 should turn (anticlockwise) from its zero
+const float J2_MAX_DEG   = 175.0f;    // furthest joint 2 should turn (clockwise) from its zero
 const float WRIST_MIN_US = 750.0f,  WRIST_MAX_US = 2250.0f;   // wrist servo travel (1500 -750 / +750)
 const float GRIP_OPEN_US = 1120.0f;   // scissors widest open (1500 - 380). Closed end = GRIP_CLOSED_US above
 
 // ---- Moving after zeroing ----
-// Centre = halfway between zero and the max for each stepper, halfway between min and max for the wrist,
-// and CLOSED (GRIP_CLOSED_US) for the scissors.
 const bool CENTER_AFTER_ZERO = true;   // false = each part just zeros, nothing moves on to a centre
-const bool WRIST_SWEEP       = true;   // after zeroing, the wrist swings to its min and max before centring  // true = recentre automatically after every successful zeroing
-const bool CENTER_Z          = false;  // false = Z stays at zero after zeroing / recentring (joints and servos still move)
+const bool WRIST_SWEEP       = true;   // after zeroing, the wrist swings to its min and max before centring
+const bool CENTER_Z          = false;  // false = Z stays at zero after zeroing / recentring
 
 // ---- Scan pattern ----
 const bool SCAN_AFTER_ZERO = true;    // start scanning by itself once zeroing (and recentring) has finished
 const bool SCAN_LOOP       = true;    // after the top height, go back to the start and scan again
-// Heights to scan at, in mm above zero, bottom first. Must be within 0 - Z_MAX_MM.
-const float SCAN_LEVELS_MM[] = {20.0f, 75.0f, 130.0f, 185.0f, 240.0f};
-// The poses at each height, in order. J1 / J2 in degrees from their zero, wrist in us.
-// The plants are either side of the lead screw, so each view turns the whole arm AND the wrist until the
-// camera (on the end of the wrist) faces sideways. J1, J2 and the wrist move together between views.
-// These defaults come from the CAD kinematics (arm_kinematics.h): camera 180 mm in front of the lead screw,
-// 250 mm out to the side, facing straight out. That file has two directions marked "check": which way J2 bends
-// and which way the wrist turns. If a view doesn't point the camera sideways, TEACH IT instead:
-//   jog with j1 / j2 / wrist until the camera faces the plants, type  view left  (or view right),
-//   then  views  prints lines to paste over these. Add rows to look at more angles.
+const uint32_t PASS_PAUSE_MS = 3000;   // after a pass: back to the base, every joint centred, wait this long, go again
+const float SCAN_LEVELS_MM[] = {Z_MAX_MM * 1.0f / 3.0f, Z_MAX_MM * 2.0f / 3.0f, Z_MAX_MM};
 struct View { const char* name; float j1, j2, wristUs; };
+const float J1_SCAN_DEG = J1_MAX_DEG * 0.5f;   // J1's centre (90 deg with J1_MAX_DEG = 180)
+// The two sides of the sweep: J1 centred, J2 and the wrist at their LIMITS (the measured J2_MAX_DEG / zero and
+// WRIST_MIN_US / WRIST_MAX_US). If a side points the camera away from the plants, swap the two wrist values.
+// To fine-tune: go right, jog, view right (same for left), then views prints lines to paste here.
 const View VIEWS[] = {
-  //  name      J1 deg   J2 deg   wrist us
-  { "right",   70.0f,  166.7f,    750.0f },   // first side it goes to. J1 20 deg from its centre (90) - checked OK
-  { "left",   100.0f,    7.2f,   2250.0f },   // J1 10 deg the other way (20 looked too wide on this side)
+  //  name      J1 deg        J2 deg        wrist us
+  { "right",  J1_SCAN_DEG,  J2_MAX_DEG,   WRIST_MIN_US },   // first side it looks at, at every height
+  { "left",   J1_SCAN_DEG,  0.0f,         WRIST_MAX_US },
 };
-// To change how far J1 swings on a side, move that J1 number closer to (or further from) 90.
-// If the wrist turns the camera AWAY from the plants (towards the lead screw), swap the two wrist numbers.
-const bool     SERPENTINE   = true;   // true = every other height visits the views in reverse order
-const uint32_t DWELL_MS     = 1500;   // how long to stop and look at each view
-const bool     WATCH_WHILE_MOVING = true;   // false = only look for tomatoes while stopped at a view
+const uint32_t DWELL_MS     = 3000;   // how long to hold each side while the camera checks for red
+const bool     WATCH_WHILE_MOVING = false;  // true = also react to red seen while swinging / moving up
 const int      MAX_PICKS_PER_VIEW = 2;      // after this many picks at one view, move on to the next
 
-// ---- Camera link (same settings as harvester_pick) ----
-const bool     CAMERA_ON        = true;    // false = ignore the camera board (only t works)
-const uint8_t  PIN_VISION_RX    = 16, PIN_VISION_TX = 17;   // UART2. Only RX needs a wire.
-const long     VISION_BAUD      = 115200;
-const uint32_t VISION_STALE_MS  = 400;     // a camera line older than this is ignored
-const int      TRIGGER_FRAMES   = 2;       // frames in a row with a tomato that interrupt the scan
-const int      CONFIRM_FRAMES   = 3;       // frames in a row, arm still, to accept it
-const uint32_t SETTLE_MS        = 300;     // wait after stopping before trusting the camera
+// ---- Wireless camera link (ESP-NOW) ----
+const bool     CAMERA_ON       = true;    // false = ignore the camera board (only t works)
+const uint8_t  LINK_ID         = 7;       // must match LINK_ID in tomato_vision_wireless
+const uint8_t  LINK_CHANNEL    = 0;       // 0 = find the camera board's Wi-Fi channel by itself. 1-13 = always use that one.
+const uint32_t LINK_HOP_MS     = 150;     // while searching: how long to listen on each channel
+const uint32_t LINK_LOST_MS    = 1500;    // nothing heard for this long = link lost, search again
+const uint32_t LINK_WAIT_MS    = 3000;    // at the start of a scan, wait up to this long for the camera board
+const uint32_t VISION_STALE_MS = 400;     // a camera packet older than this is ignored
+const int      TRIGGER_FRAMES  = 2;       // frames with red among the last 5 that stop the sweep (copes with flicker)
+const int      CONFIRM_FRAMES  = 3;       // frames with red, arm still, to accept it (not necessarily in a row)
+const uint32_t SETTLE_MS       = 300;     // wait after stopping before trusting the camera
 const uint32_t CONFIRM_TIMEOUT_MS     = 1500;
 const uint32_t FALSE_ALARM_HOLDOFF_MS = 1500;   // after a false alarm, don't react again for this long
-const uint32_t PLACEHOLDER_PICK_MS    = 2000;   // how long the placeholder "pick" waits
 
-// ---- Speeds for jogging and recentring (not zeroing) ----
+// ---- The pick: track the tomato, move up to it, cut on the camera board's command ----
+const bool  CUT_ENABLED       = true;     // false = everything except actually closing the scissors on the tomato
+const float BALL_DIAMETER_MM  = 50.0f;    // MEASURE your fake tomato: the camera uses it as a ruler
+const float CAMERA_HFOV_DEG   = 60.0f;    // camera's left-to-right view angle. Only used to judge distance (see camera)
+const float VERTICAL_SIGN     = +1.0f;    // -1 if Z moves AWAY from the tomato (up when it is low)
+const float CENTRE_TOL_MM      = 4.0f;    // "lined up" = within this, sideways and up/down
+const float APPROACH_CENTRE_MM = 12.0f;   // only move forwards once lined up within this
+const float CENTRE_GAIN        = 0.6f;    // fraction of the measured offset corrected per look (1 = all of it, overshoots)
+const float MAX_Z_STEP_MM      = 10.0f;   // biggest up/down correction in one go
+const float PICK_SPEED_SCALE   = 0.5f;    // joints and Z move at this fraction of their normal speed during a pick
+// Steering J1, J2 and the wrist (see "steering by the camera")
+const float LATERAL_SIGN       = 0.0f;    // picture mirrored left/right? 0 = find out at the first pick, +1 = no, -1 = yes
+const float PROBE_J1_DEG       = 4.0f;    // nudges used to find the directions at the first pick. Bigger = clearer, but
+const float PROBE_WRIST_DEG    = 8.0f;    // the tomato must stay in view. (Wrist in servo degrees: 8 deg = about 67 us)
+const float PROBE_J1_TAKEUP_DEG = 1.5f;   // J1 is belt driven: a small move first takes up the belt's slack (0 = off)
+const float MAX_JOINT_STEP_DEG = 5.0f;    // biggest single joint move per look (the rest follows on the next looks)
+const float HEADING_SEARCH_DEG = 45.0f;   // how far off the straight line to the tomato it may come in, to stay inside limits
+const float MAX_PLAN_SWING_DEG = 60.0f;   // never plan a J1 / J2 swing bigger than this in one look (elbow flip guard)
+const int   MEASURE_FRAMES     = 3;       // camera frames averaged per look (steadier numbers)
+const float APPROACH_GAIN        = 0.5f;  // fraction of the remaining distance moved forwards per look
+const float APPROACH_MIN_STEP_MM = 3.0f;
+const float APPROACH_MAX_STEP_MM = 20.0f; // biggest step nearer per look (smaller = slower but no overshoot)
+const float APPROACH_MAX_MM      = 200.0f;   // never go further forwards than this in one pick
+const float APPROACH_LIFT_MM     = 15.0f; // while far off, keep the blades this much higher than the cut point, so they
+                                          // come in above the fruit. 0 = straight in.
+const float LIFT_UNTIL_FACTOR    = 1.4f;  // drop to the cut height once closer than this x the cut distance
+const int      PICK_MAX_LOOKS    = 40;
+const int      PICK_LOST_LIMIT   = 3;     // looks in a row without the tomato before giving up
+const uint32_t PICK_TIMEOUT_MS   = 30000;
+const uint32_t LOOK_TIMEOUT_MS   = 1500;  // no camera packet for this long during a pick = give up
+const uint32_t CUT_WAIT_MS       = 800;   // looks close enough to us: wait this long for the cut command
+const uint32_t CUT_HOLD_MS       = 600;   // keep the scissors shut this long before backing out
+// The blades only reach a little past the camera, so the last part is done blind: the camera lines up on the
+// taught spot from where it can still see the whole tomato, then the arm pushes CUT_PUSH_MM straight in (blades onto
+// the stem), cuts, releases and comes back out by the same amount. Teach the cut point CUT_PUSH_MM back from the stem
+// (see "TEACHING THE CUT POINT" at the top).
+const float    CUT_PUSH_MM       = 25.0f;
+const uint32_t AFTER_PICK_IGNORE_MS = 3000;  // after a pick, ignore sightings for this long
+
+// ---- Checking the cut worked ----
+// After each cut (close, release, back out to the lined-up spot) the camera checks for red where the tomato was.
+// Still there = not cut: line up and cut again, up to CUT_RETRIES more times (3 cuts in all), then move on.
+const int      CUT_RETRIES          = 2;      // extra attempts after the first (2 = up to 3 cuts on one tomato)
+const uint32_t VERIFY_SETTLE_MS     = 700;    // after backing out: let a missed tomato stop swinging before looking
+const uint32_t VERIFY_WATCH_MS      = 600;    // then watch for this long
+const int      VERIFY_MOVE_PERMILLE = 150;    // within this of where it was, and about the same size = still there
+
+// ---- Arm geometry, seen from above: used by the pick to steer, and by the where command. Small errors are corrected
+//      by the camera look by look; the wrist direction and picture mirroring are found by the camera if left at 0. ----
+// Lengths from arm_kinematics.h (the CAD). Units below are THIS sketch's: degrees from each joint's zero, wrist in us.
+const float LINK1_MM  = 103.7f;           // J1 to J2
+const float LINK2_MM  = 108.6f;           // J2 to J3 (the wrist)
+const float CAMERA_MM = 92.0f;            // J3 to the camera lens
+// MEASURE THESE with the straight / set straight commands: everything the pick does is worked out from them.
+const float J1_STRAIGHT_DEG   = 90.0f;    // J1 reading when link 1 points straight out from the lead screw
+const float J2_STRAIGHT_DEG   = 90.0f;    // J2 reading when link 2 is in line with link 1
+const float WRIST_STRAIGHT_US = 1500.0f;  // wrist when the camera is in line with link 2
+// Which way each joint turns as its number goes UP, seen from above: +1 = anticlockwise, -1 = clockwise.
+const float J1_TURN    = -1.0f;           // J1 positive = clockwise (checked on the arm)
+const float J2_TURN    = -1.0f;           // J2 positive = clockwise (checked on the arm: j2 10 turns it clockwise)
+const float WRIST_TURN = 0.0f;            // more wrist us = +1 anticlockwise / -1 clockwise. 0 = find out at the first pick
+
+// ---- Speeds for jogging, recentring and the pick (not zeroing) ----
 const float Z_MOVE_SPEED  = 10.0f;    // mm/s
 const float J1_MOVE_SPEED = 45.0f;    // deg/s
 const float J2_MOVE_SPEED = 45.0f;    // deg/s
@@ -233,6 +278,7 @@ const float J2_MOVE_SPEED = 45.0f;    // deg/s
 const float STEPS_PER_MOTOR_REV = FULL_STEPS_PER_REV * MICROSTEPS;
 const float startSpeed = START_SPEED * MICROSTEPS;     // driver steps/s
 const float accel      = DEFAULT_ACCEL * MICROSTEPS;   // driver steps/s per s
+const float WRIST_US_PER_DEG = (SERVO_MAX_US - SERVO_MIN_US) / 180.0f;
 
 struct Axis {
   const char* name;         // what you type
@@ -278,33 +324,85 @@ struct ServoCh {
 };
 
 const int NUM_SERVOS = 2;
+enum { S_WRIST = 0, S_GRIP = 1 };
 ServoCh servos[NUM_SERVOS] = {
   {"wrist", "Wrist",    CH_WRIST, SERVO_MIN_US, SERVO_MAX_US,   WRIST_ZERO_US, WRIST_MIN_US, WRIST_MAX_US,    0, WRIST_SWEEP, WRIST_ZERO_US, false},
   {"grip",  "Scissors", CH_GRIP,  SERVO_MIN_US, GRIP_CLOSED_US, GRIP_ZERO_US,  GRIP_OPEN_US, GRIP_CLOSED_US, +1, false,       GRIP_ZERO_US,  false},
 };
 
-// An arm position: Z in mm, J1 / J2 in degrees from zero, wrist in us.
-// (Defined up here, before any function, because the Arduino IDE adds function declarations near the top.)
-struct Pose { float z, j1, j2, wristUs; };
+// Types used by functions below. (Defined up here, before any function, because the Arduino IDE adds function
+// declarations near the top.)
+struct Pose    { float z, j1, j2, wristUs; };   // an arm position: Z mm, J1 / J2 deg from zero, wrist us
+struct ArmQ    { float j1, j2, wristUs; };      // the three joints that swing the camera round
+struct CamPose { float x, y, h; };              // camera seen from above: mm from J1 (x ahead, y left), h radians (+ = left)
+struct TomatoSeen { float rightMm, downMm, dist, size; bool clipped, cut; };   // what the camera measured (mm)
+enum { MEAS_OK = 0, MEAS_NOT_FOUND = 1, MEAS_NO_CAMERA = 2, MEAS_USER = 3, MEAS_MOVE_FAILED = 4 };
+
+// The radio packet from the camera board. MUST be identical in tomato_vision_wireless (same fields, same order).
+const uint32_t LINK_MAGIC   = 0x544F4D41;       // "TOMA"
+const uint8_t  LINK_VERSION = 2;
+enum { PKT_FOUND = 1, PKT_CUT = 2, PKT_CLIPPED = 4, PKT_HELD = 8 };   // HELD: lost a moment ago, last position sent
+struct __attribute__((packed)) VisionPacket {
+  uint32_t magic;
+  uint8_t  version;
+  uint8_t  linkId;
+  uint8_t  flags;        // PKT_FOUND, PKT_CUT, PKT_CLIPPED (fruit runs off the edge of the picture)
+  uint8_t  channel;      // Wi-Fi channel the camera board is on (information only)
+  uint32_t frame;
+  int16_t  ex, ey;       // tomato centre from the aim point, +right / +down, permille of half the picture width
+  int16_t  size;         // tomato width, permille of the picture width
+  int16_t  red;          // how red, 0-255
+  int16_t  cutSize;      // cut window: at least this big ...
+  int16_t  cutSizeMax;   // ... and no bigger than this
+};
+
+float speedScale = 1.0f;     // the pick slows the joints down (PICK_SPEED_SCALE)
 
 // ---- scan / camera state ----
-enum { STOP_NONE = 0, STOP_USER = 1, STOP_TOMATO = 2 };
+enum { STOP_NONE = 0, STOP_USER = 1, STOP_TOMATO = 2, STOP_CUT = 3 };
 int  stopWhy  = STOP_NONE;   // why the last move or dwell ended early
 bool watching = false;       // true while the scan wants tomato sightings to interrupt it
+bool watchingCut = false;    // true while a pick wants the cut command to interrupt moves
 bool simTomato = false;      // set by typing t during a scan
 bool scanning  = false;      // true while runScan is in charge (keeps the printout short)
 
+// What the radio receive function last got. Written on the Wi-Fi task, read through visionPoll() under the lock.
+portMUX_TYPE rxMux = portMUX_INITIALIZER_UNLOCKED;
+struct RxState {
+  VisionPacket pkt;
+  uint32_t     rxMs;
+  uint32_t     count;        // packets accepted since boot
+  int          consec;       // packets in a row with a tomato
+  uint8_t      hist;         // found / not found of the last 8 packets, newest in bit 0
+  uint8_t      mac[6];       // the camera board it listens to (the first one heard)
+  bool         haveMac;
+};
+RxState rx = {};
+
+// The copy the rest of the sketch uses.
 struct Vision {
-  uint32_t rxMs;       // millis() when the last camera line arrived
-  bool     found;
-  int      dx, dy, size, red;
-  int      consec;     // frames in a row with found
+  uint32_t rxMs;       // millis() when the last camera packet arrived
+  bool     found;      // a tomato is in view
+  bool     cut;        // the camera board says: close the scissors
+  bool     held;       // lost for a frame or two: last known position (counts for spotting, never for steering)
+  bool     clipped;    // the fruit runs off the edge of the picture (measurements less certain)
+  int      ex, ey;     // from the aim point, +right / +down, permille of half the picture width
+  int      size;       // permille of the picture width (bigger = closer)
+  int      red;
+  int      cutSize, cutSizeMax;   // the cut window
+  int      consec;     // packets in a row with found
+  int      recent;     // packets with found among the last 5
+  int      camChannel;
+  uint32_t frame;
+  uint32_t lastCount;  // rx.count when last copied
   bool     everSeen;
 };
 Vision   vis = {};
-char     visLine[64];
-uint8_t  visLen = 0;
 uint32_t ignoreUntilMs = 0;
+
+volatile uint8_t linkChannel = 1;   // channel this board is listening on
+volatile bool    linkLocked  = false;
+volatile int     linkEvent   = 0;   // 1 = just found the camera board, 2 = just lost it (printed by visionPoll)
 
 const int NUM_LEVELS    = sizeof(SCAN_LEVELS_MM) / sizeof(SCAN_LEVELS_MM[0]);
 const int NUM_VIEWS     = sizeof(VIEWS) / sizeof(VIEWS[0]);
@@ -312,6 +410,8 @@ View views[NUM_VIEWS];       // working copy of VIEWS (changed by the view comma
 const int NUM_WAYPOINTS = NUM_LEVELS * NUM_VIEWS;
 int  scanIdx   = 0;          // the waypoint the scan is heading to / looking from (where it resumes)
 int  pickedCount = 0;
+
+enum { PICK_CUT = 0, PICK_MISSED = 1, PICK_ABORT = 2, PICK_GAVE_UP = 3 };   // GAVE_UP = cut tried, tomato still there
 
 char     line[64];
 uint8_t  lineLen = 0;
@@ -323,6 +423,11 @@ void centerAll();
 bool moveAxisTo(Axis& a, float units);
 bool moveServoTo(int si, float us);
 float centreOf(const ServoCh& sv);
+ArmQ currentArmQ();
+CamPose camForward(const ArmQ& q);
+void visionPoll();
+bool lookAfterSettle();
+bool moveArmTogether(float j1, float j2, float wristUs);
 
 // ------------------------------ helpers ------------------------------
 
@@ -350,6 +455,11 @@ bool stopRequested() {
 int findAxis(const char* name) {
   for (int i = 0; i < NUM_AXES; i++) if (!strcmp(name, axes[i].name)) return i;
   return -1;
+}
+
+bool allZeroed() {
+  for (int i = 0; i < NUM_AXES; i++) if (!axes[i].zeroed) return false;
+  return true;
 }
 
 // ------------------------------ stepping ------------------------------
@@ -383,8 +493,6 @@ long jogUntil(const Axis& a, bool positive, float unitsPerSec, bool wantPressed,
     if (n >= maxSteps) { abortReason = "travelled too far"; return -1; }
     if (Serial.available() && stopRequested()) { abortReason = "stopped by you"; return -1; }
     const float v = fminf(vTarget, sqrtf(v0 * v0 + 2.0f * accel * (float)n));
-    // Keep watching the switch the whole time it waits for the next step, not just once per step,
-    // so even a very short press is caught.
     while ((int32_t)(micros() - nextStep) < 0) {
       if (limitHit(a) == wantPressed) return n;
     }
@@ -447,7 +555,6 @@ bool zeroAxis(Axis& a) {
   const long found = jogUntil(a, false, a.fast, true, maxTravel);
   if (found < 0) {
     if (abortReason && !strcmp(abortReason, "travelled too far")) {
-      // Say how far the sketch THINKS it went, so it can be compared with how far the arm really moved.
       Serial.printf("  searched %.0f %s in %.1f s without finding the switch\n",
                     maxTravel / a.stepsPerUnit, a.unit, (millis() - searchStart) / 1000.0f);
       Serial.println("  If the arm really moved much LESS than that, MICROSTEPS doesn't match the M0-M2 wiring.");
@@ -471,7 +578,6 @@ bool zeroAxis(Axis& a) {
   if (limitRaw(a)) Serial.println("  WARNING: still touching the switch after backing off - check it releases cleanly");
   a.zeroed = true;
   a.pos = 0;
-  // The real clearance is a whole number of steps, so it can differ a little from the setting.
   Serial.printf("  %s zeroed (%.2f %s clear of the switch)\n", a.label, backoffSteps / a.stepsPerUnit, a.unit);
   return true;
 }
@@ -505,7 +611,6 @@ bool servoAfterZero(int si) {
 }
 
 // One part of the sequence: zero it, then (if CENTER_AFTER_ZERO) move it to its centre.
-// Returns false if it failed or you stopped it.
 bool doPart(int p) {
   if (p >= P_WRIST) {
     const int si = p - P_WRIST;
@@ -525,7 +630,6 @@ bool doPart(int p) {
 }
 
 // Runs SEQUENCE: each part zeros and moves before the next one starts.
-// Stops at the first part that fails, so nothing moves with an earlier part in an unknown place.
 void zeroAll() {
   Serial.println("\nZEROING");
   for (int k = 0; k < NUM_PARTS; k++) {
@@ -554,49 +658,155 @@ bool parseFloat(const char* s, float& out) {
   return end != s && *end == 0;
 }
 
-// ------------------------------ camera link ------------------------------
+// ------------------------------ wireless camera link ------------------------------
 
-void parseVisionLine() {
-  unsigned long seq;
-  int f, dx, dy, sz, rd;
-  if (sscanf(visLine, "V,%lu,%d,%d,%d,%d,%d", &seq, &f, &dx, &dy, &sz, &rd) != 6) return;   // garbage: ignore
-  vis.rxMs = millis();
-  vis.found = (f != 0);
-  vis.dx = dx; vis.dy = dy; vis.size = sz; vis.red = rd;
-  vis.consec = vis.found ? vis.consec + 1 : 0;
-  vis.everSeen = true;
+// Runs on the Wi-Fi task for every packet heard. Kept short: check it, copy it, count it.
+void onCameraPacket(const uint8_t* mac, const uint8_t* data, int len) {
+  if (len != (int)sizeof(VisionPacket)) return;
+  VisionPacket p;
+  memcpy(&p, data, sizeof(p));
+  if (p.magic != LINK_MAGIC || p.version != LINK_VERSION || p.linkId != LINK_ID) return;   // not ours
+  portENTER_CRITICAL(&rxMux);
+  if (!rx.haveMac) { memcpy(rx.mac, mac, 6); rx.haveMac = true; }
+  if (memcmp(mac, rx.mac, 6) == 0) {                         // only the camera board it locked on to
+    rx.pkt    = p;
+    rx.rxMs   = millis();
+    rx.count++;
+    rx.consec = (p.flags & PKT_FOUND) ? rx.consec + 1 : 0;
+    rx.hist   = (uint8_t)((rx.hist << 1) | ((p.flags & (PKT_FOUND | PKT_HELD)) ? 1 : 0));   // flicker-filled
+  }
+  portEXIT_CRITICAL(&rxMux);
 }
 
-// Reads whatever the camera board has sent. Cheap: called on every motor step.
-void visionPoll() {
-  if (!CAMERA_ON) return;
-  while (Serial2.available()) {
-    const char c = (char)Serial2.read();
-    if (c == '\n') { visLine[visLen] = 0; parseVisionLine(); visLen = 0; }
-    else if (c != '\r') {
-      if (visLen < sizeof(visLine) - 1) visLine[visLen++] = c;
-      else visLen = 0;                          // overlong line: start over
+void setChannel(uint8_t ch) {
+  if (esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE) == ESP_OK) linkChannel = ch;
+}
+
+// Background task: while nothing is heard, step through channels 1-13 until the camera board turns up.
+void linkTask(void*) {
+  uint32_t lastHop = 0;
+  for (;;) {
+    uint32_t last, count;
+    portENTER_CRITICAL(&rxMux);
+    last = rx.rxMs;
+    count = rx.count;
+    portEXIT_CRITICAL(&rxMux);
+    const uint32_t now = millis();
+    const bool heard = count > 0 && (now - last) < LINK_LOST_MS;
+    if (heard) {
+      if (!linkLocked) { linkLocked = true; linkEvent = 1; }
+    } else {
+      if (linkLocked) { linkLocked = false; linkEvent = 2; }
+      if (LINK_CHANNEL == 0 && now - lastHop >= LINK_HOP_MS) {
+        lastHop = now;
+        setChannel(linkChannel % 13 + 1);
+      }
     }
+    vTaskDelay(pdMS_TO_TICKS(20));
   }
 }
 
-// Throws away camera lines that queued up while the arm was busy, so old sightings can't trigger anything.
+void linkStart() {
+  if (!CAMERA_ON) return;
+  WiFi.persistent(false);
+  WiFi.mode(WIFI_STA);              // radio on, but never joins a network
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect();
+  WiFi.setSleep(false);             // power saving would make it miss packets
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("!! ESP-NOW did not start - no camera link (scan still runs, only t finds tomatoes)");
+    return;
+  }
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  esp_now_register_recv_cb([](const esp_now_recv_info_t* info, const uint8_t* data, int len) {
+    onCameraPacket(info->src_addr, data, len);
+  });
+#else
+  esp_now_register_recv_cb([](const uint8_t* mac, const uint8_t* data, int len) {
+    onCameraPacket(mac, data, len);
+  });
+#endif
+  setChannel(LINK_CHANNEL ? LINK_CHANNEL : 1);
+  xTaskCreatePinnedToCore(linkTask, "cameraLink", 3072, nullptr, 1, nullptr, 0);
+  Serial.printf("Camera link: ESP-NOW, link id %d, %s. This board's MAC: %s\n", LINK_ID,
+                LINK_CHANNEL ? "fixed channel" : "searching channels 1-13", WiFi.macAddress().c_str());
+}
+
+// Copies the newest camera packet (if there is a new one) into vis. Cheap: called on every motor step.
+void visionPoll() {
+  if (!CAMERA_ON) return;
+  portENTER_CRITICAL(&rxMux);
+  if (rx.count != vis.lastCount) {
+    const VisionPacket& p = rx.pkt;
+    vis.lastCount  = rx.count;
+    vis.rxMs       = rx.rxMs;
+    vis.found      = (p.flags & PKT_FOUND) != 0;
+    vis.cut        = (p.flags & PKT_CUT) != 0;
+    vis.held       = (p.flags & PKT_HELD) != 0;
+    vis.clipped    = (p.flags & PKT_CLIPPED) != 0;
+    vis.ex         = p.ex;
+    vis.ey         = p.ey;
+    vis.size       = p.size;
+    vis.red        = p.red;
+    vis.cutSize    = p.cutSize;
+    vis.cutSizeMax = p.cutSizeMax;
+    vis.frame      = p.frame;
+    vis.camChannel = p.channel;
+    vis.consec     = rx.consec;
+    vis.recent     = __builtin_popcount(rx.hist & 0x1F);
+    vis.everSeen   = true;
+  }
+  portEXIT_CRITICAL(&rxMux);
+
+  if (linkEvent) {
+    const int e = linkEvent;
+    linkEvent = 0;
+    if (e == 1) Serial.printf("Camera link: hearing the camera board on channel %d (%02X:%02X:%02X:%02X:%02X:%02X)\n",
+                              linkChannel, rx.mac[0], rx.mac[1], rx.mac[2], rx.mac[3], rx.mac[4], rx.mac[5]);
+    else        Serial.println("Camera link: lost - searching the channels again");
+  }
+}
+
+// Start counting "frames in a row" from now.
+void resetConsec() {
+  portENTER_CRITICAL(&rxMux);
+  rx.consec = 0;
+  rx.hist = 0;
+  portEXIT_CRITICAL(&rxMux);
+  vis.consec = 0;
+  vis.recent = 0;
+}
+
+// Forgets the last packet, so only packets that arrive from now on can trigger anything.
 void visionFlush() {
   if (!CAMERA_ON) return;
-  while (Serial2.available()) Serial2.read();
-  visLen = 0;
+  portENTER_CRITICAL(&rxMux);
+  rx.consec = 0;
+  rx.hist = 0;
+  vis.lastCount = rx.count;
+  portEXIT_CRITICAL(&rxMux);
   vis.consec = 0;
+  vis.recent = 0;
   vis.found = false;
+  vis.cut = false;
 }
 
 bool visionFresh() { return vis.everSeen && (int32_t)(millis() - vis.rxMs) < (int32_t)VISION_STALE_MS; }
 
-// True when a tomato should interrupt the scan: typed t, or the camera has seen one in TRIGGER_FRAMES frames.
+// Distance to the tomato from its size in the picture (needs BALL_DIAMETER_MM and CAMERA_HFOV_DEG).
+float distanceFromSize(float sizePermille) {
+  const float k = 2.0f * tanf(0.5f * CAMERA_HFOV_DEG * DEG_TO_RAD);
+  return BALL_DIAMETER_MM * 1000.0f / (k * fmaxf(sizePermille, 1.0f));
+}
+
+// True when a tomato should interrupt the scan: typed t, or the camera has seen red in TRIGGER_FRAMES of the last
+// 5 frames (not necessarily in a row: detection often flickers in and out, especially at the edge of the picture).
 bool tomatoSeen() {
   if (simTomato) return true;
-  return CAMERA_ON && (int32_t)(millis() - ignoreUntilMs) >= 0 && visionFresh() && vis.found &&
-         vis.consec >= TRIGGER_FRAMES;
+  return CAMERA_ON && (int32_t)(millis() - ignoreUntilMs) >= 0 && visionFresh() && vis.recent >= TRIGGER_FRAMES;
 }
+
+bool cutCommanded() { return CAMERA_ON && visionFresh() && vis.cut; }
 
 // Called on every step of every move and during dwells. Reads the camera and the keyboard.
 // Returns true if the current move should stop (stopWhy says why).
@@ -609,15 +819,21 @@ bool checkStop() {
     else if (stopWhy == STOP_NONE) stopWhy = STOP_USER;
   }
   if (stopWhy == STOP_NONE && watching && tomatoSeen()) stopWhy = STOP_TOMATO;
+  if (stopWhy == STOP_NONE && watchingCut && cutCommanded()) stopWhy = STOP_CUT;
   return stopWhy != STOP_NONE;
 }
 
 const char* stopText() {
-  return stopWhy == STOP_TOMATO ? " (TOMATO SEEN)" : (stopWhy == STOP_USER ? " (stopped by you)" : "");
+  switch (stopWhy) {
+    case STOP_TOMATO: return " (TOMATO SEEN)";
+    case STOP_CUT:    return " (CUT COMMAND)";
+    case STOP_USER:   return " (stopped by you)";
+    default:          return "";
+  }
 }
 
 // Moves a zeroed stepper to `units` (mm or deg from zero), with a ramp up and down.
-// Allowed from 0 to the axis's full travel. Stops early if you type something, or if it touches its
+// Allowed from 0 to the axis's full travel. Stops early (smoothly) if checkStop() says so, or if it touches its
 // switch on the way down (then the position is lost and the axis has to be zeroed again).
 bool moveAxisTo(Axis& a, float units) {
   if (!a.zeroed) { Serial.printf("%s is not zeroed - type zero %s first\n", a.label, a.name); return false; }
@@ -635,7 +851,7 @@ bool moveAxisTo(Axis& a, float units) {
   const bool positive = toSteps(a, units) > a.pos;
   setDirection(a, positive);
 
-  const float vMax = a.moveSpeed * a.stepsPerUnit;
+  const float vMax = a.moveSpeed * a.stepsPerUnit * speedScale;
   const float v0   = fminf(startSpeed, vMax);
   bool slowing = false, hitSwitch = false;
   uint32_t nextStep = micros();
@@ -671,17 +887,17 @@ bool moveAxisTo(Axis& a, float units) {
   return !slowing;
 }
 
-// Ramps a servo to `us`, kept inside its hard limits. Returns false if you typed something to stop it.
+// Ramps a servo to `us`, kept inside its hard limits. Returns false if checkStop() stopped it.
 bool moveServoTo(int si, float us) {
   ServoCh& sv = servos[si];
   if (!pcaFound) { Serial.println("PCA9685 not found - no servo output"); return false; }
   const float wanted = us;
   us = constrain(us, sv.hardMin, sv.hardMax);
   if (us != wanted) Serial.printf("  limited: %s is never sent outside %.0f-%.0f us\n", sv.label, sv.hardMin, sv.hardMax);
+  stopWhy = STOP_NONE;
   if (scanning && sv.us == us) return true;      // already there: nothing to say
   const float step = SERVO_SPEED_US_S * 0.02f;   // per 20 ms
   bool stopped = false;
-  stopWhy = STOP_NONE;
   while (sv.us != us) {
     if (fabsf(us - sv.us) <= step) sv.us = us;
     else sv.us += (us > sv.us) ? step : -step;
@@ -704,7 +920,6 @@ float centreOf(const ServoCh& sv) {
 }
 
 // Moves every part to its centre, one at a time in SEQUENCE order (no wrist sweep).
-// Parts that aren't zeroed are skipped.
 void centerAll() {
   Serial.println("RECENTRING");
   for (int k = 0; k < NUM_PARTS; k++) {
@@ -731,7 +946,7 @@ void printLimits() {
   Serial.println("LIMITS - paste these over the matching lines in the settings, then upload:");
   Serial.printf("const float Z_MAX_MM     = %.1ff;    // highest the carriage should go above zero\n", axes[AX_Z].maxUnits);
   Serial.printf("const float J1_MAX_DEG   = %.1ff;    // furthest joint 1 should turn (clockwise) from its zero\n", axes[AX_J1].maxUnits);
-  Serial.printf("const float J2_MAX_DEG   = %.1ff;    // furthest joint 2 should turn (anticlockwise) from its zero\n", axes[AX_J2].maxUnits);
+  Serial.printf("const float J2_MAX_DEG   = %.1ff;    // furthest joint 2 should turn (clockwise) from its zero\n", axes[AX_J2].maxUnits);
   Serial.printf("const float WRIST_MIN_US = %.1ff,  WRIST_MAX_US = %.1ff;   // wrist servo travel\n", servos[0].minUs, servos[0].maxUs);
   Serial.printf("const float GRIP_OPEN_US = %.1ff;   // scissors widest open (GRIP_CLOSED_US above is the closed end)\n", servos[1].minUs);
   if (servos[1].maxUs < GRIP_CLOSED_US - 0.5f)
@@ -777,20 +992,17 @@ Pose currentPose() {
            axes[AX_J2].pos / axes[AX_J2].stepsPerUnit, servos[0].us };
 }
 
-// Waypoint k -> which height and which view (every other height runs the views backwards if SERPENTINE).
+// Waypoint k -> which height and which side. Every height: each side in the listed order.
 int levelOf(int k) { return k / NUM_VIEWS; }
-int viewOf(int k) {
-  const int v = k % NUM_VIEWS;
-  return (SERPENTINE && (levelOf(k) % 2 == 1)) ? NUM_VIEWS - 1 - v : v;
-}
+int viewOf(int k)  { return k % NUM_VIEWS; }
 Pose waypointPose(int k) {
   const View& v = views[viewOf(k)];
   return { SCAN_LEVELS_MM[levelOf(k)], v.j1, v.j2, v.wristUs };
 }
 
 // Moves J1, J2 and the wrist TOGETHER: they start and finish at the same moment, so the camera sweeps
-// smoothly from one side to the other instead of one joint at a time. Each one stays within its own speed,
-// and the whole move ramps up and down. Stops (smoothly) if a tomato is seen or you type something.
+// smoothly instead of one joint at a time. Each one stays within its own speed, and the whole move ramps up and
+// down. Stops (smoothly) if checkStop() says so.
 bool moveArmTogether(float j1, float j2, float wristUs) {
   Axis* ax[2] = { &axes[AX_J1], &axes[AX_J2] };
   const float target[2] = { j1, j2 };
@@ -804,7 +1016,7 @@ bool moveArmTogether(float j1, float j2, float wristUs) {
     start[i] = ax[i]->pos;
     dist[i]  = toSteps(*ax[i], units) - start[i];
     if (dist[i] != 0) {
-      vs = fminf(vs, ax[i]->moveSpeed * ax[i]->stepsPerUnit / labs(dist[i]));
+      vs = fminf(vs, ax[i]->moveSpeed * ax[i]->stepsPerUnit * speedScale / labs(dist[i]));
       as = fminf(as, accel / labs(dist[i]));
     }
   }
@@ -813,7 +1025,7 @@ bool moveArmTogether(float j1, float j2, float wristUs) {
   const float w0 = w.us;
   const float wd = useWrist ? constrain(wristUs, w.hardMin, w.hardMax) - w0 : 0.0f;
   if (wd != 0.0f) {
-    vs = fminf(vs, SERVO_SPEED_US_S / fabsf(wd));
+    vs = fminf(vs, SERVO_SPEED_US_S * speedScale / fabsf(wd));
     as = fminf(as, 4.0f * SERVO_SPEED_US_S / fabsf(wd));
   }
   if (dist[0] == 0 && dist[1] == 0 && wd == 0.0f) return true;     // already there
@@ -890,8 +1102,7 @@ bool moveArmTogether(float j1, float j2, float wristUs) {
   return !stopping;
 }
 
-// Moves to a pose: Z first on its own (so the arm keeps its pose while it rises), then J1, J2 and the wrist
-// together. Returns false if a move was stopped (stopWhy says why).
+// Moves to a pose: Z first on its own, then J1, J2 and the wrist together. False if a move was stopped.
 bool goToPose(const Pose& p) {
   if (!moveAxisTo(axes[AX_Z], p.z)) return false;
   return moveArmTogether(p.j1, p.j2, p.wristUs);
@@ -911,12 +1122,37 @@ void printViews() {
 }
 
 // Stands still and looks. Returns false if a tomato is seen or you type something (stopWhy says which).
+// The look always lasts a full `ms` of REAL watching: if sightings are being ignored for a moment (just after a false
+// alarm or a pick), the look is made longer by that much, so no view is ever skipped.
 bool dwell(uint32_t ms) {
   stopWhy = STOP_NONE;
-  const uint32_t end = millis() + ms;
+  const uint32_t start = (int32_t)(ignoreUntilMs - millis()) > 0 ? ignoreUntilMs : millis();
+  const uint32_t end = start + ms;
+  uint32_t last = vis.lastCount, nextReport = millis() + 1000;
+  int frames = 0, red = 0;
   while ((int32_t)(end - millis()) > 0) {
     if (checkStop()) return false;
+    if (vis.lastCount != last) { last = vis.lastCount; frames++; if (vis.found || vis.held) red++; }
+    if (scanning && (int32_t)(millis() - nextReport) >= 0) {   // once a second: is the camera talking, does it see red?
+      nextReport += 1000;
+      if (frames == 0) Serial.printf("    looking: NO camera packets (link %s, channel %d) - type camera after pausing to check\n",
+                                     linkLocked ? "was receiving" : "searching", linkChannel);
+      else             Serial.printf("    looking: %d frames this second, red in %d%s\n", frames, red,
+                                     (int32_t)(millis() - ignoreUntilMs) < 0 ? " (ignoring sightings for a moment)" : "");
+      frames = red = 0;
+    }
     delay(1);
+  }
+  return true;
+}
+
+// Waits without reacting to tomatoes. False if you type something.
+bool dwellQuiet(uint32_t ms) {
+  const uint32_t end = millis() + ms;
+  while ((int32_t)(end - millis()) > 0) {
+    visionPoll();
+    if (Serial.available() && stopRequested()) { stopWhy = STOP_USER; return false; }
+    delay(5);
   }
   return true;
 }
@@ -924,36 +1160,596 @@ bool dwell(uint32_t ms) {
 // The arm has stopped because of a sighting. Wait for it to settle, then the camera must keep seeing the tomato.
 bool confirmTomato() {
   if (simTomato) { Serial.println("  (typed t - treating it as a real tomato)"); return true; }
-  Serial.printf("  possible tomato (dx %d, dy %d, size %d) - checking with the arm still\n", vis.dx, vis.dy, vis.size);
+  Serial.printf("  possible tomato (ex %d, ey %d, size %d) - checking with the arm still\n", vis.ex, vis.ey, vis.size);
   const uint32_t settleEnd = millis() + SETTLE_MS;
   while ((int32_t)(settleEnd - millis()) > 0) visionPoll();
-  vis.consec = 0;                                     // only count frames from now on
+  visionFlush();                                      // only count frames from now on
+  uint32_t last = vis.lastCount;
+  int frames = 0, red = 0;
   const uint32_t giveUp = millis() + CONFIRM_TIMEOUT_MS;
-  while ((int32_t)(giveUp - millis()) > 0) {
+  while ((int32_t)(giveUp - millis()) > 0 && frames < 3 * CONFIRM_FRAMES) {
     visionPoll();
-    if (visionFresh() && vis.found && vis.consec >= CONFIRM_FRAMES) { Serial.println("  confirmed"); return true; }
+    if (vis.lastCount != last) {
+      last = vis.lastCount;
+      frames++;
+      if (vis.found || vis.held) red++;
+      if (red >= CONFIRM_FRAMES) { Serial.printf("  confirmed (red in %d of %d frames)\n", red, frames); return true; }
+    }
   }
-  Serial.println("  false alarm - carrying on");
+  Serial.printf("  false alarm (red in only %d of %d frames%s) - carrying on\n", red, frames,
+                frames == 0 ? ": NO camera packets arriving" : "");
   ignoreUntilMs = millis() + FALSE_ALARM_HOLDOFF_MS;
   return false;
 }
 
-// ============ PLACEHOLDER - the real pick goes here ============
-// Called with the arm stopped and a tomato in view (vis.dx / dy / size say where it is in the picture).
-// The real version will centre on the fruit, approach, cut and drop it. It may move the arm anywhere,
-// as long as every axis is still zeroed afterwards: the scan then drives back to where it stopped.
-// Return false to stop the scan (e.g. something went wrong).
-bool pickTomato() {
-  Serial.printf("  PICK (placeholder): tomato at dx %d, dy %d, size %d - waiting %lu ms\n",
-                vis.dx, vis.dy, vis.size, (unsigned long)PLACEHOLDER_PICK_MS);
-  delay(PLACEHOLDER_PICK_MS);
-  return true;
+// ------------------------------ camera geometry (seen from above) ------------------------------
+
+ArmQ currentArmQ() {
+  return { axes[AX_J1].pos / axes[AX_J1].stepsPerUnit, axes[AX_J2].pos / axes[AX_J2].stepsPerUnit, servos[S_WRIST].us };
+}
+
+static float wrapRad(float a) { return atan2f(sinf(a), cosf(a)); }
+
+// Which way the wrist turns (+1 / -1) and whether the picture is mirrored left/right (+1 = not mirrored, -1 =
+// mirrored). 0 = not known yet: found by findDirections() at the first pick. Set WRIST_TURN / LATERAL_SIGN to skip that.
+float wristTurn = WRIST_TURN;
+float imageLat  = LATERAL_SIGN;
+float j1Straight = J1_STRAIGHT_DEG, j2Straight = J2_STRAIGHT_DEG, wristStraightUs = WRIST_STRAIGHT_US;   // set straight changes these
+bool directionsKnown() { return wristTurn != 0.0f && imageLat != 0.0f; }
+
+// Joint positions -> where the camera is and which way it points, for a given wrist direction.
+CamPose camForwardW(const ArmQ& q, float wt) {
+  const float t1 = J1_TURN * (q.j1 - j1Straight) * DEG_TO_RAD;
+  const float t2 = J2_TURN * (q.j2 - j2Straight) * DEG_TO_RAD;
+  const float t3 = wt * (q.wristUs - wristStraightUs) / WRIST_US_PER_DEG * DEG_TO_RAD;
+  CamPose c;
+  c.x = LINK1_MM * cosf(t1) + LINK2_MM * cosf(t1 + t2) + CAMERA_MM * cosf(t1 + t2 + t3);
+  c.y = LINK1_MM * sinf(t1) + LINK2_MM * sinf(t1 + t2) + CAMERA_MM * sinf(t1 + t2 + t3);
+  c.h = wrapRad(t1 + t2 + t3);
+  return c;
+}
+
+CamPose camForward(const ArmQ& q) { return camForwardW(q, wristTurn != 0.0f ? wristTurn : 1.0f); }
+
+// Wanted camera position and direction -> joint positions. Of the two elbow choices it takes the one nearest
+// `from`. False if out of reach or a joint would go past its limit.
+bool camInverse(const CamPose& c, const ArmQ& from, ArmQ& out) {
+  const float wt = wristTurn != 0.0f ? wristTurn : 1.0f;
+  const float wx = c.x - CAMERA_MM * cosf(c.h);       // step back from the camera to the wrist
+  const float wy = c.y - CAMERA_MM * sinf(c.h);
+  float c2 = (wx * wx + wy * wy - LINK1_MM * LINK1_MM - LINK2_MM * LINK2_MM) / (2.0f * LINK1_MM * LINK2_MM);
+  if (c2 > 1.0f || c2 < -1.0f) return false;
+  const float bend = acosf(c2);
+
+  bool found = false;
+  float bestCost = 1.0e9f;
+  for (int side = -1; side <= 1; side += 2) {
+    const float t2 = side * bend;
+    const float t1 = wrapRad(atan2f(wy, wx) - atan2f(LINK2_MM * sinf(t2), LINK1_MM + LINK2_MM * cosf(t2)));
+    const float t3 = wrapRad(c.h - t1 - t2);
+    ArmQ q;
+    q.j1      = j1Straight + t1 * RAD_TO_DEG / J1_TURN;
+    q.j2      = j2Straight + t2 * RAD_TO_DEG / J2_TURN;
+    q.wristUs = wristStraightUs + t3 * RAD_TO_DEG / wt * WRIST_US_PER_DEG;
+    const float e = 0.05f;
+    if (q.j1 < -e || q.j1 > axes[AX_J1].maxUnits + e) continue;
+    if (q.j2 < -e || q.j2 > axes[AX_J2].maxUnits + e) continue;
+    if (q.wristUs < servos[S_WRIST].minUs - 0.5f || q.wristUs > servos[S_WRIST].maxUs + 0.5f) continue;
+    q.j1      = constrain(q.j1, 0.0f, axes[AX_J1].maxUnits);
+    q.j2      = constrain(q.j2, 0.0f, axes[AX_J2].maxUnits);
+    q.wristUs = constrain(q.wristUs, servos[S_WRIST].minUs, servos[S_WRIST].maxUs);
+    // A big swing for a small move means the elbow would flip over: not wanted.
+    if (fabsf(q.j1 - from.j1) > MAX_PLAN_SWING_DEG || fabsf(q.j2 - from.j2) > MAX_PLAN_SWING_DEG) continue;
+    const float cost = fabsf(q.j1 - from.j1) + fabsf(q.j2 - from.j2) + fabsf(q.wristUs - from.wristUs) / WRIST_US_PER_DEG;
+    if (cost < bestCost) { bestCost = cost; out = q; found = true; }
+  }
+  return found;
+}
+
+// ------------------------------ steering by the camera ------------------------------
+// Each look the camera measures the tomato: how far away it is and how far right of / below the aim point, in mm
+// (its known size is the ruler). With the arm model above that gives where the tomato is, seen from above. The arm
+// then works out a camera position nearer to it, ON THE LINE TO THE TOMATO AND POINTING AT IT, and the J1, J2 and
+// wrist angles for that. J1 is what swings the whole arm out towards a plant at the side, so it does most of the
+// approaching. If that exact heading can't be reached (a joint or the wrist at its limit), headings either side are
+// tried until one fits. After every move it measures again, so small errors in the model are corrected as it goes.
+// The model can't know which way the wrist turns or whether the picture is mirrored: at the first pick it nudges
+// J1 and the wrist and works that out from how the tomato moved (findDirections). Set WRIST_TURN / LATERAL_SIGN to
+// the values it prints to skip that next time.
+
+// Where the tomato is (seen from above, mm from J1), from a measurement taken at pose q.
+void tomatoXY(const ArmQ& q, const TomatoSeen& t, float lat, float wt, float& tx, float& ty) {
+  const CamPose c = camForwardW(q, wt);
+  tx = c.x + t.dist * cosf(c.h) + lat * t.rightMm * sinf(c.h);
+  ty = c.y + t.dist * sinf(c.h) - lat * t.rightMm * cosf(c.h);
+}
+
+// What the camera would measure, from pose q, of a tomato at (tx, ty).
+void predictSeen(const ArmQ& q, float lat, float wt, float tx, float ty, float& right, float& dist) {
+  const CamPose c = camForwardW(q, wt);
+  const float dx = tx - c.x, dy = ty - c.y;
+  dist  = dx * cosf(c.h) + dy * sinf(c.h);
+  right = lat * (dx * sinf(c.h) - dy * cosf(c.h));
+}
+
+// J1, J2 in degrees from zero; i = 2 is the wrist, in servo degrees.
+void jointLimits(int i, float& lo, float& hi) {
+  if (i == 0)      { lo = 0.0f; hi = axes[AX_J1].maxUnits; }
+  else if (i == 1) { lo = 0.0f; hi = axes[AX_J2].maxUnits; }
+  else             { lo = servos[S_WRIST].minUs / WRIST_US_PER_DEG; hi = servos[S_WRIST].maxUs / WRIST_US_PER_DEG; }
+}
+
+// Waits for the arm to settle, then averages up to MEASURE_FRAMES fresh frames.
+int measureTomato(TomatoSeen& t) {
+  if (!lookAfterSettle()) return stopWhy == STOP_USER ? MEAS_USER : MEAS_NO_CAMERA;
+  float ex = 0.0f, ey = 0.0f, size = 0.0f;
+  int found = 0, frames = 0;
+  t.clipped = false;
+  t.cut = false;
+  uint32_t last = vis.lastCount;
+  bool fresh = true;                                    // the frame lookAfterSettle just got counts as the first
+  const uint32_t giveUp = millis() + LOOK_TIMEOUT_MS;
+  while (found < MEASURE_FRAMES && frames < 3 * MEASURE_FRAMES) {   // copes with detection flickering in and out
+    visionPoll();
+    if (fresh || vis.lastCount != last) {
+      fresh = false;
+      last = vis.lastCount;
+      frames++;
+      if (vis.cut) { t.cut = true; return MEAS_OK; }
+      if (vis.found) { ex += vis.ex; ey += vis.ey; size += vis.size; found++; if (vis.clipped) t.clipped = true; }
+    }
+    if ((int32_t)(millis() - giveUp) >= 0) break;
+    if (Serial.available() && stopRequested()) { stopWhy = STOP_USER; return MEAS_USER; }
+  }
+  if (found == 0) return MEAS_NOT_FOUND;
+  size = fmaxf(size / found, 1.0f);
+  const float mmPer = BALL_DIAMETER_MM / (2.0f * size);
+  t.size    = size;
+  t.rightMm = (ex / found) * mmPer;
+  t.downMm  = VERTICAL_SIGN * (ey / found) * mmPer;
+  t.dist    = distanceFromSize(size);
+  return MEAS_OK;
+}
+
+int moveAndMeasure(const ArmQ& q, TomatoSeen& t) {
+  if (!moveArmTogether(q.j1, q.j2, q.wristUs)) return stopWhy == STOP_USER ? MEAS_USER : MEAS_MOVE_FAILED;
+  return measureTomato(t);
+}
+
+// First pick only: nudge J1, then the wrist, and see which wrist direction and picture orientation explain how the
+// tomato moved. t is the measurement before; afterwards it holds the latest one. Returns a MEAS_ code.
+int findDirections(TomatoSeen& t) {
+  Serial.println("  finding which way the wrist turns and whether the picture is mirrored (first pick only) ...");
+  const bool wasWatching = watchingCut;
+  watchingCut = false;                                   // don't stop a nudge half way
+  int m = MEAS_OK;
+  float lo, hi;
+
+  ArmQ qa = currentArmQ();
+  TomatoSeen ta = t, tb, tc;
+  jointLimits(0, lo, hi);
+  const float s1 = (hi - qa.j1 >= qa.j1 - lo) ? 1.0f : -1.0f;
+  if (PROBE_J1_TAKEUP_DEG > 0.0f) {                      // J1 is belt driven: take up the slack first
+    ArmQ qt = qa;
+    qt.j1 += s1 * PROBE_J1_TAKEUP_DEG;
+    m = moveAndMeasure(qt, ta);
+    if (m != MEAS_OK || ta.cut) { t = ta; watchingCut = wasWatching; return m; }
+    qa = currentArmQ();
+  }
+  ArmQ qb = qa;
+  qb.j1 += s1 * PROBE_J1_DEG;
+  m = moveAndMeasure(qb, tb);
+  if (m != MEAS_OK || tb.cut) { t = tb; watchingCut = wasWatching; return m; }
+  qb = currentArmQ();
+
+  jointLimits(2, lo, hi);
+  const float wdeg = qb.wristUs / WRIST_US_PER_DEG;
+  const float s3 = (hi - wdeg >= wdeg - lo) ? 1.0f : -1.0f;
+  ArmQ qc = qb;
+  qc.wristUs += s3 * PROBE_WRIST_DEG * WRIST_US_PER_DEG;
+  m = moveAndMeasure(qc, tc);
+  if (m != MEAS_OK || tc.cut) { t = tc; watchingCut = wasWatching; return m; }
+  qc = currentArmQ();
+  watchingCut = wasWatching;
+  Serial.printf("    J1 %+.0f deg: tomato moved %+.1f mm sideways, %+.1f mm nearer/further\n", s1 * PROBE_J1_DEG,
+                tb.rightMm - ta.rightMm, tb.dist - ta.dist);
+  Serial.printf("    wrist %+.0f us: tomato moved %+.1f mm sideways, %+.1f mm nearer/further\n",
+                s3 * PROBE_WRIST_DEG * WRIST_US_PER_DEG, tc.rightMm - tb.rightMm, tc.dist - tb.dist);
+
+  float best = 1.0e9f, second = 1.0e9f, bestLat = 1.0f, bestWt = 1.0f;
+  for (int a = 0; a < 2; a++) {
+    const float lat = a ? -1.0f : 1.0f;
+    if (LATERAL_SIGN != 0.0f && lat != LATERAL_SIGN) continue;
+    for (int b = 0; b < 2; b++) {
+      const float wt = b ? -1.0f : 1.0f;
+      if (WRIST_TURN != 0.0f && wt != WRIST_TURN) continue;
+      float tx, ty, r, d, e = 0.0f;
+      tomatoXY(qa, ta, lat, wt, tx, ty);
+      predictSeen(qb, lat, wt, tx, ty, r, d);
+      e += (r - tb.rightMm) * (r - tb.rightMm) + 0.3f * (d - tb.dist) * (d - tb.dist);
+      predictSeen(qc, lat, wt, tx, ty, r, d);
+      e += (r - tc.rightMm) * (r - tc.rightMm) + 0.3f * (d - tc.dist) * (d - tc.dist);
+      e = sqrtf(e);
+      if (e < best) { second = best; best = e; bestLat = lat; bestWt = wt; }
+      else if (e < second) second = e;
+    }
+  }
+  wristTurn = bestWt;
+  imageLat  = bestLat;
+  Serial.printf("  found: more wrist us turns the camera %s, picture %s (fits to %.1f mm; next best %.1f mm)\n",
+                wristTurn > 0.0f ? "ANTICLOCKWISE" : "CLOCKWISE", imageLat > 0.0f ? "NOT mirrored" : "MIRRORED", best, second);
+  if (second < 1.5f * best)
+    Serial.println("  (not a clear answer - if the steering goes wrong, set WRIST_TURN and LATERAL_SIGN by hand)");
+  Serial.printf("  to skip this check next time:  const float WRIST_TURN = %+.0ff;   const float LATERAL_SIGN = %+.0ff;\n",
+                wristTurn, imageLat);
+  t = tc;
+  return MEAS_OK;
+}
+
+// A camera pose at distance D from the tomato (tx, ty) pointing straight at it. The heading h0 is tried first, then
+// headings either side in 5 degree steps up to HEADING_SEARCH_DEG, until J1, J2 and the wrist can all reach it.
+bool planLook(float tx, float ty, float D, float h0, const ArmQ& from, ArmQ& out, float& hUsed) {
+  const int n = (int)(HEADING_SEARCH_DEG / 5.0f);
+  for (int k = 0; k <= n; k++) {
+    for (int s = 1; s >= -1; s -= 2) {
+      if (k == 0 && s < 0) continue;
+      const float h = h0 + s * k * 5.0f * DEG_TO_RAD;
+      const CamPose c = { tx - D * cosf(h), ty - D * sinf(h), h };
+      if (camInverse(c, from, out)) { hUsed = h; return true; }
+    }
+  }
+  return false;
+}
+
+// Moves the camera mm straight back from where it points (negative = forwards). True unless you stopped it.
+bool moveAwayFromTomato(float mm) {
+  const ArmQ q = currentArmQ();
+  const CamPose c = camForward(q);
+  const float L = 200.0f;                                  // a point ahead of the camera to keep pointing at
+  ArmQ goal;
+  float hUsed;
+  if (!planLook(c.x + L * cosf(c.h), c.y + L * sinf(c.h), L + mm, c.h, q, goal, hUsed)) return true;
+  return moveArmTogether(goal.j1, goal.j2, goal.wristUs) || stopWhy != STOP_USER;
+}
+
+// ------------------------------ the pick ------------------------------
+
+// Waits for the first camera packet that arrived at least SETTLE_MS after now (so it shows the arm at rest).
+// False if the camera goes quiet or you type something (then stopWhy = STOP_USER).
+bool lookAfterSettle() {
+  stopWhy = STOP_NONE;
+  const uint32_t want   = millis() + SETTLE_MS;
+  const uint32_t giveUp = want + LOOK_TIMEOUT_MS;
+  while (true) {
+    visionPoll();
+    if (vis.everSeen && (int32_t)(vis.rxMs - want) >= 0) return true;
+    if ((int32_t)(millis() - giveUp) >= 0) return false;
+    if (Serial.available() && stopRequested()) { stopWhy = STOP_USER; return false; }
+  }
+}
+
+// Holds still for up to ms, waiting for the camera board's cut command.
+bool waitForCut(uint32_t ms) {
+  const uint32_t end = millis() + ms;
+  while ((int32_t)(end - millis()) > 0) {
+    visionPoll();
+    if (cutCommanded()) return true;
+    if (Serial.available() && stopRequested()) { stopWhy = STOP_USER; return false; }
+  }
+  return false;
+}
+
+// Look, move, look, move ... until the camera board sends the cut command (returns STEER_READY), or it gives up
+// (STEER_FAILED, why says why), or you press a key (STEER_USER). `approached` adds up the forward moves of the
+// whole pick, so APPROACH_MAX_MM holds across retries.
+enum { STEER_READY = 0, STEER_FAILED = 1, STEER_USER = 2 };
+
+int steerToCut(uint32_t deadline, float& approached, const char*& why) {
+  bool  waitedForCut = false, rechecked = false, steppedNearer = false;
+  int   lost = 0, wrongWay = 0, stuck = 0, notNearer = 0, outOfReach = 0;
+  float prevErr = -1.0f, rangeBefore = 0.0f, stepBefore = 0.0f;
+  TomatoSeen t;
+  why = "ran out of looks (PICK_MAX_LOOKS)";
+
+  for (int look = 1; look <= PICK_MAX_LOOKS; look++) {
+    if ((int32_t)(millis() - deadline) >= 0) { why = "time limit (PICK_TIMEOUT_MS)"; return STEER_FAILED; }
+    int m = measureTomato(t);
+    if (m == MEAS_USER) return STEER_USER;
+    if (m == MEAS_NO_CAMERA) { why = "the camera board stopped sending"; return STEER_FAILED; }
+    if (m == MEAS_NOT_FOUND) {
+      Serial.printf("  look %d: no tomato in view\n", look);
+      steppedNearer = false;
+      if (++lost >= PICK_LOST_LIMIT) { why = "lost sight of the tomato"; return STEER_FAILED; }
+      continue;
+    }
+    if (t.cut) return STEER_READY;
+    lost = 0;
+
+    if (!directionsKnown()) {
+      m = findDirections(t);
+      if (m == MEAS_USER) return STEER_USER;
+      if (m == MEAS_NO_CAMERA)   { why = "the camera board stopped sending"; return STEER_FAILED; }
+      if (m == MEAS_NOT_FOUND)   { why = "lost sight of the tomato while checking the directions (make PROBE_J1_DEG / PROBE_WRIST_DEG smaller)"; return STEER_FAILED; }
+      if (m == MEAS_MOVE_FAILED) { why = "a joint touched its switch"; return STEER_FAILED; }
+      if (t.cut) return STEER_READY;
+    }
+
+    // Where the tomato is, seen from above.
+    const ArmQ    qNow = currentArmQ();
+    const CamPose c    = camForward(qNow);
+    float tx, ty;
+    tomatoXY(qNow, t, imageLat, wristTurn, tx, ty);
+    const float range = hypotf(tx - c.x, ty - c.y);
+
+    const float cutSize  = vis.cutSize > 0 ? (float)vis.cutSize : 400.0f;
+    const float cutMax   = vis.cutSizeMax > vis.cutSize ? (float)vis.cutSizeMax : 1.25f * cutSize;
+    const float cutDist  = distanceFromSize(0.5f * (cutSize + cutMax));   // aim for the middle of the cut window
+    // While still far off, hold the blades APPROACH_LIFT_MM above the cut point, so they come in above the fruit:
+    // steer as if the fruit were that much higher than it is.
+    const float lift     = t.dist > LIFT_UNTIL_FACTOR * cutDist ? APPROACH_LIFT_MM : 0.0f;
+    const float rightMm  = t.rightMm;                    // as seen in the picture
+    const float downMm   = t.downMm - lift;
+    const bool  inWindow = t.size >= cutSize && t.size <= cutMax;
+    Serial.printf("  look %d: %.0f mm %s, %.0f mm %s%s, about %.0f mm away (cuts at about %.0f)%s%s\n", look,
+                  fabsf(rightMm), rightMm >= 0.0f ? "right" : "left", fabsf(downMm), downMm >= 0.0f ? "low" : "high",
+                  lift > 0.0f ? " (of the raised approach line)" : "", t.dist, cutDist,
+                  t.clipped ? "  - runs off the edge of the picture" : "", t.size > cutMax ? "  - TOO CLOSE" : "");
+
+    // Moving nearer must bring the tomato nearer. If it doesn't, the arm model is off.
+    if (steppedNearer) {
+      if (rangeBefore - range < 0.3f * stepBefore) {
+        if (++notNearer >= 2) {
+          why = "moving nearer didn't bring the tomato nearer: check J1_STRAIGHT_DEG / J2_STRAIGHT_DEG / J1_TURN / J2_TURN (where command)";
+          return STEER_FAILED;
+        }
+      } else {
+        notNearer = 0;
+      }
+    }
+    steppedNearer = false;
+
+    const bool centred = fabsf(rightMm) <= CENTRE_TOL_MM && fabsf(downMm) <= CENTRE_TOL_MM;
+    if (centred && inWindow && !t.clipped) {             // in the cut window by our own measure: hold still for the command
+      waitedForCut = true;
+      if (waitForCut(CUT_WAIT_MS)) return STEER_READY;
+      if (stopWhy == STOP_USER) return STEER_USER;
+    }
+
+    // A growing error: the directions found may be wrong. Find them again once, then give up.
+    const float err = hypotf(rightMm, downMm);
+    if (prevErr >= 0.0f && err > 1.3f * prevErr && err > 2.0f * CENTRE_TOL_MM) {
+      if (++wrongWay >= 2) {
+        if (rechecked) { why = "the tomato keeps getting further off: check VERTICAL_SIGN, and that the tomato is not swinging"; return STEER_FAILED; }
+        Serial.println("  the error keeps growing - checking the directions again");
+        wristTurn = WRIST_TURN;
+        imageLat  = LATERAL_SIGN;
+        rechecked = true;
+        wrongWay  = 0;
+        prevErr   = -1.0f;
+        continue;
+      }
+    } else {
+      wrongWay = 0;
+    }
+    prevErr = err;
+
+    // This look's move: up/down with Z; nearer (or further, if too close) and re-aimed with J1, J2 and the wrist.
+    const float up = constrain(-CENTRE_GAIN * downMm, -MAX_Z_STEP_MM, MAX_Z_STEP_MM);   // low in the picture = Z down
+    float fwd = 0.0f;
+    // Moving nearer needs the tomato roughly lined up sideways. Up/down is corrected by Z at the same time, so it
+    // only holds the approach back when the blades are too LOW (they could hit the fruit); too high is safe.
+    const bool linedUp = fabsf(rightMm) <= APPROACH_CENTRE_MM && downMm >= -APPROACH_CENTRE_MM;
+    if (t.size > cutMax)                                  // too close: the blades could be past the stem - back off
+      fwd = -constrain(APPROACH_GAIN * (cutDist - t.dist), APPROACH_MIN_STEP_MM, APPROACH_MAX_STEP_MM);
+    else if (t.clipped)                                   // part of the fruit is out of view: recentre before going closer
+      fwd = 0.0f;
+    else if (linedUp && t.size < cutSize)                 // lined up (on the raised line while far off): move in
+      fwd = constrain(APPROACH_GAIN * (t.dist - cutDist), APPROACH_MIN_STEP_MM, APPROACH_MAX_STEP_MM);
+    if (approached + fwd > APPROACH_MAX_MM) { why = "went APPROACH_MAX_MM forwards without getting close enough"; return STEER_FAILED; }
+
+    bool moved = false;
+
+    // Up / down: the carriage.
+    if (fabsf(up) >= 0.3f) {
+      const float zNow = axes[AX_Z].pos / axes[AX_Z].stepsPerUnit;
+      const float zNew = constrain(zNow + up, 0.0f, axes[AX_Z].maxUnits);
+      if (fabsf(zNew - zNow) >= 0.1f) {
+        moveAxisTo(axes[AX_Z], zNew);
+        if (stopWhy == STOP_CUT)  return STEER_READY;
+        if (stopWhy == STOP_USER) return STEER_USER;
+        if (!axes[AX_Z].zeroed)   { why = "Z touched its switch"; return STEER_FAILED; }
+        moved = true;
+      } else {
+        Serial.printf("  Z is at the end of its travel (%.0f mm) - can't go %s\n", zNow, up > 0.0f ? "higher" : "lower");
+      }
+    }
+
+    // Nearer, pointing at the tomato: J1, J2 and the wrist.
+    if (fabsf(rightMm) > CENTRE_TOL_MM * 0.5f || fwd != 0.0f) {
+      // Turn only part of the way towards the line to the tomato each look (CENTRE_GAIN): turning all the way at
+      // once overshoots, because the model is never perfect. The next look measures again.
+      const float hLine = atan2f(ty - c.y, tx - c.x);     // the line from the camera to the tomato
+      const float h0    = c.h + CENTRE_GAIN * wrapRad(hLine - c.h);
+      ArmQ  goal;
+      float hUsed;
+      bool  ok = planLook(tx, ty, range - fwd, h0, qNow, goal, hUsed);
+      if (!ok && fwd > 0.0f) {
+        ok = planLook(tx, ty, range, h0, qNow, goal, hUsed);
+        if (ok) Serial.println("    can't get nearer from here (reach or joint limits) - only re-aiming");
+        fwd = 0.0f;
+        if (++outOfReach >= 3) {
+          why = "the tomato is out of the arm's reach (the arm can't get the camera close enough - the plant needs to be nearer the arm)";
+          return STEER_FAILED;
+        }
+      } else if (ok && fwd > 0.0f) {
+        outOfReach = 0;
+      }
+      if (ok) {
+        const float dq[3] = {goal.j1 - qNow.j1, goal.j2 - qNow.j2, (goal.wristUs - qNow.wristUs) / WRIST_US_PER_DEG};
+        float biggest = 0.0f;
+        for (int i = 0; i < 3; i++) biggest = fmaxf(biggest, fabsf(dq[i]));
+        const float f = biggest > MAX_JOINT_STEP_DEG ? MAX_JOINT_STEP_DEG / biggest : 1.0f;   // part of the way: re-measured next look
+        Serial.printf("    move: J1 %+.1f deg, J2 %+.1f deg, wrist %+.0f us  (%.0f mm nearer%s)\n", f * dq[0], f * dq[1],
+                      f * dq[2] * WRIST_US_PER_DEG, f * fwd,
+                      fabsf(hUsed - h0) > 0.01f ? ", coming in at an angle to stay inside the joint limits" : "");
+        if (!moveArmTogether(qNow.j1 + f * dq[0], qNow.j2 + f * dq[1], qNow.wristUs + f * dq[2] * WRIST_US_PER_DEG)) {
+          if (stopWhy == STOP_CUT)  return STEER_READY;
+          if (stopWhy == STOP_USER) return STEER_USER;
+          why = "a joint touched its switch";
+          return STEER_FAILED;
+        }
+        moved = true;
+        approached += f * fwd;
+        if (fwd > 0.0f) { steppedNearer = true; rangeBefore = range; stepBefore = f * fwd; }
+      } else {
+        Serial.println("    no J1 / J2 / wrist position reaches the tomato from here (joint limits or out of reach)");
+      }
+    }
+
+    if (moved) stuck = 0;
+    else if (++stuck >= 3) {
+      why = waitedForCut ? "lined up and inside the cut window, but no cut command came (is the fruit off the camera board's aim point? re-teach the cut point)"
+                         : "can't get any closer from here (edge of the arm's reach or a joint limit)";
+      return STEER_FAILED;
+    }
+  }
+  return STEER_FAILED;
+}
+
+// The scissors have just closed. Did the tomato drop? A cut tomato falls (out of view, or well down the picture);
+// a missed one is still hanging in the same place, the same size.
+enum { VERIFY_GONE = 0, VERIFY_STILL_THERE = 1, VERIFY_UNKNOWN = 2 };
+
+int verifyCut(int ex0, int ey0, int size0) {
+  Serial.println("  checking for red where the tomato was ...");
+  const uint32_t settleEnd = millis() + VERIFY_SETTLE_MS;     // let it fall, or stop swinging
+  while ((int32_t)(settleEnd - millis()) > 0) {
+    visionPoll();
+    if (Serial.available() && stopRequested()) { stopWhy = STOP_USER; return VERIFY_UNKNOWN; }
+  }
+  visionFlush();                                              // only judge on frames from now on
+  uint32_t last = vis.lastCount;
+  int frames = 0, still = 0;
+  const uint32_t watchEnd = millis() + VERIFY_WATCH_MS;
+  while ((int32_t)(watchEnd - millis()) > 0) {
+    visionPoll();
+    if (vis.lastCount != last) {
+      last = vis.lastCount;
+      frames++;
+      const bool same = vis.found && abs(vis.ex - ex0) <= VERIFY_MOVE_PERMILLE && abs(vis.ey - ey0) <= VERIFY_MOVE_PERMILLE &&
+                        vis.size >= 0.7f * size0 && vis.size <= 1.4f * size0;
+      if (same) still++;
+    }
+    if (Serial.available() && stopRequested()) { stopWhy = STOP_USER; return VERIFY_UNKNOWN; }
+  }
+  if (frames < 2) { Serial.println("  (no camera frames to check with)"); return VERIFY_UNKNOWN; }
+  Serial.printf("  tomato still in the same place in %d of %d frames\n", still, frames);
+  return (still * 2 > frames) ? VERIFY_STILL_THERE : VERIFY_GONE;
+}
+
+// Called with the arm stopped and a tomato in view. Opens the scissors, steers onto the tomato, moves up to it,
+// closes the scissors on the camera board's cut command, checks the tomato dropped (and if not opens, backs off
+// and tries again, up to CUT_RETRIES times), then backs out. The scan then returns to where it stopped.
+int pickTomato() {
+  watching = false;
+  watchingCut = false;
+  Serial.printf("  PICK: tomato at ex %d, ey %d, size %d (about %.0f mm away)\n", vis.ex, vis.ey, vis.size,
+                distanceFromSize(vis.size));
+
+  // 1. Tomato found: open the scissors.
+  if (SERVOS_ON && pcaFound) {
+    Serial.println("  opening the scissors");
+    if (!moveServoTo(S_GRIP, servos[S_GRIP].minUs)) return PICK_ABORT;    // only a key press can stop this
+  }
+
+  const Pose    startPose = currentPose();
+  float approached = 0.0f;
+  const char* why = "";
+  int result = PICK_MISSED;
+
+  for (int attempt = 1; attempt <= 1 + CUT_RETRIES; attempt++) {
+    if (attempt > 1) Serial.printf("  CUT ATTEMPT %d of %d\n", attempt, 1 + CUT_RETRIES);
+
+    // 2. Line up on the stem until the camera board says cut.
+    watchingCut = true;
+    speedScale = PICK_SPEED_SCALE;
+    const int s = steerToCut(millis() + PICK_TIMEOUT_MS, approached, why);
+    watchingCut = false;
+    speedScale = 1.0f;
+    if (s == STEER_USER) { Serial.println("  PICK stopped by you - the arm stays where it is"); return PICK_ABORT; }
+    if (s == STEER_FAILED) { Serial.printf("  no cut: %s\n", why); break; }
+
+    // 3. Cut.
+    if (!(CUT_ENABLED && SERVOS_ON && pcaFound)) {
+      Serial.println("  CUT command from the camera board (CUT_ENABLED = false: scissors stay open, nothing to check)");
+      result = PICK_CUT;
+      break;
+    }
+    // Lined up: remember how the tomato looks from here, to compare with after the cut.
+    const int ex0 = vis.ex, ey0 = vis.ey, size0 = max(vis.size, 1);
+    speedScale = PICK_SPEED_SCALE;
+    if (CUT_PUSH_MM > 0.0f) {                             // the blades onto the stem (blind: too close for the camera)
+      Serial.printf("  CUT command from the camera board - pushing %.0f mm in, blades onto the stem\n", CUT_PUSH_MM);
+      if (!moveAwayFromTomato(-CUT_PUSH_MM)) { speedScale = 1.0f; Serial.println("  PICK stopped by you"); return PICK_ABORT; }
+    }
+    Serial.println("  closing the scissors");
+    moveServoTo(S_GRIP, GRIP_CLOSED_US);
+    delay(CUT_HOLD_MS);
+    Serial.println("  releasing the scissors");
+    moveServoTo(S_GRIP, servos[S_GRIP].minUs);
+    if (CUT_PUSH_MM > 0.0f) {                             // back to the lined-up spot, where the camera sees properly
+      Serial.printf("  backing out %.0f mm to check\n", CUT_PUSH_MM);
+      if (!moveAwayFromTomato(CUT_PUSH_MM)) { speedScale = 1.0f; Serial.println("  PICK stopped by you"); return PICK_ABORT; }
+    }
+    speedScale = 1.0f;
+
+    // 4. Is there still red where the tomato was?
+    const int v = verifyCut(ex0, ey0, size0);
+    if (stopWhy == STOP_USER) { Serial.println("  PICK stopped by you - the arm stays where it is"); return PICK_ABORT; }
+    if (v == VERIFY_GONE)    { Serial.println("  CUT CONFIRMED - the tomato has dropped"); result = PICK_CUT; break; }
+    if (v == VERIFY_UNKNOWN) { Serial.println("  could not check the cut - counting it as done"); result = PICK_CUT; break; }
+
+    // Still there.
+    if (attempt > CUT_RETRIES) {
+      Serial.printf("  still not cut after %d attempts - leaving this tomato and carrying on\n", attempt);
+      result = PICK_GAVE_UP;
+      break;
+    }
+    Serial.println("  red is still there - lining up and cutting again");
+    visionFlush();                                         // line up again on fresh frames only
+  }
+
+  // 5. Back out: pull away from the plant first, then J1, J2 and the wrist back to where the pick started, then Z.
+  watchingCut = false;
+  if (approached > 1.0f && !moveAwayFromTomato(fminf(approached, 40.0f))) return PICK_ABORT;
+  if (axes[AX_J1].zeroed && axes[AX_J2].zeroed) {
+    Serial.println("  backing out to where the pick started");
+    if (!moveArmTogether(startPose.j1, startPose.j2, startPose.wristUs) && stopWhy == STOP_USER) return PICK_ABORT;
+  }
+  if (axes[AX_Z].zeroed) moveAxisTo(axes[AX_Z], startPose.z);
+  if (stopWhy == STOP_USER) return PICK_ABORT;
+  if (SERVOS_ON && pcaFound && servos[S_GRIP].us != GRIP_CLOSED_US) moveServoTo(S_GRIP, GRIP_CLOSED_US);  // carried closed
+  return result;
 }
 
 void describeWaypoint(int k) {
   const Pose p = waypointPose(k);
-  Serial.printf("[%d/%d] height %d of %d (%.0f mm), looking %s\n", k + 1, NUM_WAYPOINTS, levelOf(k) + 1, NUM_LEVELS,
-                p.z, views[viewOf(k)].name);
+  Serial.printf("[%d/%d] height %d of %d (%.0f mm), checking %s for %lu s\n", k + 1, NUM_WAYPOINTS, levelOf(k) + 1,
+                NUM_LEVELS, p.z, views[viewOf(k)].name, (unsigned long)(DWELL_MS / 1000));
+}
+
+// J1, J2 and the wrist to their centres (Z stays where it is).
+bool centreArm() {
+  return moveArmTogether(0.5f * axes[AX_J1].maxUnits, 0.5f * axes[AX_J2].maxUnits, centreOf(servos[S_WRIST]));
+}
+
+// End of a pass: every joint to its centre and the scissors closed, then the carriage right down to the base.
+bool returnToBase() {
+  Serial.println("Back to the base: joints centred, then Z down to zero");
+  watching = false;
+  if (SERVOS_ON && pcaFound && !moveServoTo(S_GRIP, centreOf(servos[S_GRIP]))) return false;
+  if (!centreArm()) return false;
+  return moveAxisTo(axes[AX_Z], 0.0f);
 }
 
 // Every view and height must be inside the limits, and everything must be zeroed.
@@ -981,21 +1777,44 @@ bool scanReady() {
 void runScan() {
   if (!scanReady()) return;
   scanning = true;
-  visionFlush();
   Serial.printf("\nSCANNING: %d heights x %d views. Type t = pretend tomato, any other key = pause.\n", NUM_LEVELS, NUM_VIEWS);
-  if (CAMERA_ON) {                                    // give the camera board a moment to send a fresh line
-    vis.everSeen = false;
-    const uint32_t until = millis() + 600;
-    while (!vis.everSeen && (int32_t)(until - millis()) > 0) visionPoll();
-    if (!visionFresh()) Serial.println("  (no data from the camera board - only t will find tomatoes)");
+  if (CAMERA_ON) {                                    // give the camera link a moment to find the camera board
+    const uint32_t until = millis() + LINK_WAIT_MS;
+    while (!visionFresh() && (int32_t)(until - millis()) > 0) visionPoll();
+    if (!visionFresh()) Serial.println("  (no packets from the camera board yet - it keeps searching; meanwhile only t finds tomatoes)");
   }
+  visionFlush();
   int picksHere = 0;
 
   while (true) {
     if (scanIdx >= NUM_WAYPOINTS) {
-      if (!SCAN_LOOP) { Serial.printf("SCAN COMPLETE - %d picked. Type scan to go again.\n", pickedCount); scanIdx = 0; scanning = false; return; }
-      Serial.printf("Pass complete (%d picked so far) - starting again from the bottom\n", pickedCount);
+      Serial.printf("PASS COMPLETE - %d picked so far\n", pickedCount);
       scanIdx = 0;
+      if (!returnToBase()) {
+        Serial.println("SCAN PAUSED on the way back to the base. Type scan to carry on.");
+        scanning = false;
+        return;
+      }
+      if (!SCAN_LOOP) { Serial.println("SCAN COMPLETE. Type scan to go again."); scanning = false; return; }
+      Serial.printf("Starting the next pass in %lu s (any key = pause)\n", (unsigned long)(PASS_PAUSE_MS / 1000));
+      if (!dwellQuiet(PASS_PAUSE_MS)) {
+        Serial.println("SCAN PAUSED at the base. Type scan to carry on.");
+        scanning = false;
+        return;
+      }
+      visionFlush();
+    }
+
+    // Both sides done at this height: centre the arm before moving up to the next one.
+    if (scanIdx % NUM_VIEWS == 0 && levelOf(scanIdx) > 0 &&
+        fabsf(axes[AX_Z].pos / axes[AX_Z].stepsPerUnit - SCAN_LEVELS_MM[levelOf(scanIdx)]) > 0.5f) {
+      Serial.printf("Height %d done - centring the arm, then up to height %d\n", levelOf(scanIdx), levelOf(scanIdx) + 1);
+      watching = false;
+      if (!centreArm()) {
+        Serial.println("SCAN PAUSED. Type scan to carry on.");
+        scanning = false;
+        return;
+      }
     }
 
     // Head for the waypoint, then stop and look.
@@ -1025,11 +1844,13 @@ void runScan() {
       continue;
     }
     picksHere++;
-    const bool pickOk = pickTomato();
+    const int result = pickTomato();
     visionFlush();                                        // forget anything the camera sent during the pick
     simTomato = false;
-    if (!pickOk) { Serial.println("Pick reported a problem - scan stopped. Type scan to carry on."); scanning = false; return; }
-    pickedCount++;
+    if (result == PICK_ABORT) { Serial.println("Pick stopped - scan paused. Type scan to carry on."); scanning = false; return; }
+    if (result == PICK_CUT) pickedCount++;
+    if (result == PICK_GAVE_UP) picksHere = MAX_PICKS_PER_VIEW;   // seen again from this view = move on, don't retry it
+    ignoreUntilMs = millis() + AFTER_PICK_IGNORE_MS;
 
     // Back to exactly where it was stopped (not watching, so it isn't distracted on the way), then carry on.
     Serial.println("  returning to where it left off");
@@ -1047,21 +1868,27 @@ void watchCamera() {
   if (!CAMERA_ON) { Serial.println("CAMERA_ON is false"); return; }
   Serial.println("CAMERA - send any character to stop.");
   stopRequested();
-  uint32_t lastPrint = 0;
+  uint32_t lastPrint = 0, lastCount = vis.lastCount;
   while (!(Serial.available() && stopRequested())) {
     visionPoll();
-    if (millis() - lastPrint >= 250) {
+    if (millis() - lastPrint >= 500) {
       lastPrint = millis();
-      if (!visionFresh()) Serial.println("  no data (check the camera board, D1 -> GPIO16 and GND)");
-      else if (vis.found) Serial.printf("  TOMATO  dx %5d  dy %5d  size %4d  red %3d  (%d frames in a row)\n",
-                                        vis.dx, vis.dy, vis.size, vis.red, vis.consec);
-      else Serial.println("  nothing ripe in view");
+      const int rate = (int)((vis.lastCount - lastCount) * 2);    // packets per second
+      lastCount = vis.lastCount;
+      if (!visionFresh())
+        Serial.printf("  no packets (listening on channel %d). Camera board on? ESPNOW_ENABLED true? LINK_ID %d in both?\n",
+                      linkChannel, LINK_ID);
+      else if (vis.found)
+        Serial.printf("  TOMATO  ex %5d  ey %5d  size %4d (cuts at %d-%d)  about %3.0f mm away%s%s   [ch %d, %d packets/s]\n",
+                      vis.ex, vis.ey, vis.size, vis.cutSize, vis.cutSizeMax, distanceFromSize(vis.size),
+                      vis.clipped ? "  OFF EDGE" : "", vis.cut ? "  CUT" : "", linkChannel, rate);
+      else
+        Serial.printf("  nothing ripe in view   [ch %d, %d packets/s]\n", linkChannel, rate);
     }
   }
 }
 
-// Prints every change of every limit switch until you type something. Use it with the motor power off:
-// move each joint by hand onto its switch and check the right one says PRESSED.
+// Prints every change of every limit switch until you type something.
 void watchSwitches() {
   Serial.println("WATCHING THE LIMIT SWITCHES - press each one (or move the joint onto it). Send any character to stop.");
   bool last[NUM_AXES];
@@ -1086,12 +1913,12 @@ void watchSwitches() {
 // ------------------------------ commands ------------------------------
 
 void printHelp() {
-  Serial.println("Commands:  scan | scan restart | camera | go VIEW | view VIEW | views");
+  Serial.println("Commands:  scan | scan restart | pick | camera | go VIEW | view VIEW | views");
   Serial.println("           zero | zero z|j1|j2|wrist|grip|servos | center | center PART");
-  Serial.println("           switches | where | help");
+  Serial.println("           switches | where | straight | set straight | back MM | forward MM | help");
   Serial.println("  move:    z MM | j1 DEG | j2 DEG | wrist US | grip US   (relative)   or   PART to VALUE");
   Serial.println("  limits:  max z|j1|j2|wrist|grip | min wrist|grip | limits");
-  Serial.println("Send any character while a stepper is moving to stop it.");
+  Serial.println("Send any character while something is moving to stop it.");
 }
 
 void printWhere() {
@@ -1115,6 +1942,12 @@ void printWhere() {
       Serial.printf("  %-13s %-10s at %4.0f us   limits %4.0f-%4.0f us\n", servos[i].label,
                     servos[i].zeroed ? "zeroed," : "NOT zeroed", servos[i].us, servos[i].minUs, servos[i].maxUs);
   }
+  if (axes[AX_J1].zeroed && axes[AX_J2].zeroed) {
+    const CamPose c = camForward(currentArmQ());
+    Serial.printf("  camera        %.0f mm ahead of / %.0f mm left of joint 1, pointing %.0f deg (0 = straight ahead, +90 = left, -90 = right)\n",
+                  c.x, c.y, c.h * RAD_TO_DEG);
+  }
+  if (CAMERA_ON) Serial.printf("  camera link   %s (channel %d)\n", linkLocked ? "receiving" : "searching", linkChannel);
 }
 
 void runCommand(const char* text) {
@@ -1170,6 +2003,16 @@ void runCommand(const char* text) {
     else if (n == 2) { Serial.println("usage: scan   or   scan restart"); return; }
     runScan();
   }
+  else if (!strcmp(cmd, "pick")) {                         // track, approach and cut from where the arm is now
+    if (!allZeroed()) { Serial.println("zero the arm first"); return; }
+    visionPoll();
+    if (!visionFresh()) { Serial.println("no packets from the camera board - type camera to check the link"); return; }
+    if (!vis.found) Serial.println("the camera sees no tomato right now - trying anyway (it gives up after a few looks)");
+    const int r = pickTomato();
+    visionFlush();
+    Serial.printf("pick result: %s\n", r == PICK_CUT ? "CUT" : r == PICK_MISSED ? "no cut" :
+                                       r == PICK_GAVE_UP ? "tried, but the tomato is still there" : "stopped");
+  }
   else if (!strcmp(cmd, "camera")) watchCamera();
   else if (!strcmp(cmd, "views")) printViews();
   else if (!strcmp(cmd, "view") && n == 2) {               // record the arm's current pose as a view
@@ -1186,6 +2029,30 @@ void runCommand(const char* text) {
     const int v = findView(arg1);
     if (v < 0) { Serial.println("usage: go left   (or any view name)"); return; }
     moveArmTogether(views[v].j1, views[v].j2, views[v].wristUs);
+  }
+  else if ((!strcmp(cmd, "back") || !strcmp(cmd, "forward")) && n == 2) {   // camera straight back / forward, mm
+    float mm;
+    if (!parseFloat(arg1, mm)) { Serial.println("usage: back 25   or   forward 25   (mm)"); return; }
+    if (!allZeroed()) { Serial.println("zero the arm first"); return; }
+    moveAwayFromTomato(!strcmp(cmd, "back") ? mm : -mm);
+    printWhere();
+  }
+  else if (!strcmp(cmd, "straight")) {                     // where the arm model thinks "dead straight out" is
+    if (!axes[AX_J1].zeroed || !axes[AX_J2].zeroed) { Serial.println("zero the arm first"); return; }
+    Serial.println("Moving to what the model calls STRAIGHT: link 1, link 2 and the camera in one straight line, pointing");
+    Serial.println("straight out from the lead screw. Look from above. If it isn't dead straight, jog j1 / j2 / wrist until");
+    Serial.println("it is, then type  set straight.");
+    moveArmTogether(j1Straight, j2Straight, wristStraightUs);
+  }
+  else if (!strcmp(cmd, "set") && n == 2 && !strcmp(arg1, "straight")) {
+    if (!axes[AX_J1].zeroed || !axes[AX_J2].zeroed) { Serial.println("zero the arm first"); return; }
+    j1Straight      = axes[AX_J1].pos / axes[AX_J1].stepsPerUnit;
+    j2Straight      = axes[AX_J2].pos / axes[AX_J2].stepsPerUnit;
+    wristStraightUs = servos[S_WRIST].us;
+    Serial.println("STRAIGHT SET (used from now on). Paste these over the matching lines in the settings to keep it:");
+    Serial.printf("const float J1_STRAIGHT_DEG   = %.1ff;\n", j1Straight);
+    Serial.printf("const float J2_STRAIGHT_DEG   = %.1ff;\n", j2Straight);
+    Serial.printf("const float WRIST_STRAIGHT_US = %.0ff;\n", wristStraightUs);
   }
   else if (!strcmp(cmd, "switches")) watchSwitches();
   else if (!strcmp(cmd, "where")) printWhere();
@@ -1212,8 +2079,7 @@ bool readLine() {
 void setup() {
   Serial.begin(115200);
   delay(500);
-  Serial.println("\nHarvester: zero, recentre, scan (no stepper library)");
-  if (CAMERA_ON) Serial2.begin(VISION_BAUD, SERIAL_8N1, PIN_VISION_RX, PIN_VISION_TX);
+  Serial.println("\nHarvester: zero, scan, track and cut (wireless camera, no stepper library)");
   for (int v = 0; v < NUM_VIEWS; v++) views[v] = VIEWS[v];
 
   for (int i = 0; i < NUM_AXES; i++) {
@@ -1245,6 +2111,8 @@ void setup() {
     while (true) delay(1000);
   }
 
+  linkStart();                   // starts listening now, so the camera board is found during the zeroing
+
   if (STEPPERS_ON) {
     Serial.printf("Microstepping %d = %.0f steps per motor turn. Search speeds:\n", MICROSTEPS, STEPS_PER_MOTOR_REV);
     for (int i = 0; i < NUM_AXES; i++) {
@@ -1256,16 +2124,16 @@ void setup() {
     }
   }
   Serial.printf("Starting in %lu s - keep a hand near the motor power switch.\n", (unsigned long)(START_DELAY_MS / 1000));
-  delay(START_DELAY_MS);
+  const uint32_t startAt = millis() + START_DELAY_MS;
+  while ((int32_t)(startAt - millis()) > 0) { visionPoll(); delay(5); }   // prints when the camera board is found
   stopRequested();               // ignore anything typed during the pause
 
   zeroAll();
   printHelp();
-  bool allZeroed = true;
-  for (int i = 0; i < NUM_AXES; i++) if (!axes[i].zeroed) allZeroed = false;
-  if (SCAN_AFTER_ZERO && allZeroed) runScan();
+  if (SCAN_AFTER_ZERO && allZeroed()) runScan();
 }
 
 void loop() {
+  visionPoll();                  // keeps the link messages coming while idle
   if (readLine()) runCommand(line);
 }
